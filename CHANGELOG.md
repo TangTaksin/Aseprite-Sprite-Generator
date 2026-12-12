@@ -1,4 +1,4 @@
-# Changelog — Aseprite AI Generator (AAG)
+# Changelog — Aseprite Sprite Generator
 
 ## Python Server
 
@@ -23,10 +23,10 @@
 ### [1.0.6] — 2026-06-25
 
 #### Added
-- Integrated Sprite Fusion Pixel Snapper grid-snapping algorithm into [src/image_processing.py](file:///D:/Aseprite-AI-Generator/src/image_processing.py) for cleaning up sub-pixel rendering (mixels) in AI-generated pixel art
-- Added support for `pixel_snapping` and `pixel_size` parameters in the `/generate` endpoint in [src/api_server.py](file:///D:/Aseprite-AI-Generator/src/api_server.py)
-- Added default values for `pixel_snapping` and `pixel_size_override` in the Aseprite Extension configuration ([libs/settings-store.lua](file:///C:/Users/taksi/AppData/Roaming/Aseprite/extensions/extension-aseprite-generator/libs/settings-store.lua))
-- Added custom controls (Enable Pixel Snapping checkbox and Pixel Size Override numeric input) to the Aseprite Extension Advanced Settings dialog ([local-ui-main.lua](file:///C:/Users/taksi/AppData/Roaming/Aseprite/extensions/extension-aseprite-generator/local-ui-main.lua))
+- Integrated Sprite Fusion Pixel Snapper grid-snapping algorithm into [src/image_processing.py](src/image_processing.py) for cleaning up sub-pixel rendering (mixels) in generated pixel art
+- Added support for `pixel_snapping` and `pixel_size` parameters in the `/generate` endpoint in [src/api_server.py](src/api_server.py)
+- Added default values for `pixel_snapping` and `pixel_size_override` in the Aseprite Extension configuration (`libs/settings-store.lua`)
+- Added custom controls (Enable Pixel Snapping checkbox and Pixel Size Override numeric input) to the Aseprite Extension Advanced Settings dialog (`local-ui-main.lua`)
 
 #### Changed
 - Optimized background removal preprocessor resolution to `1024x1024` for BiRefNet to achieve high-fidelity edges and cleaner background isolation
@@ -94,7 +94,7 @@
 - Enable bfloat16 precision when GPU supports it
 - Added VAE Slicing & Tiling to reduce VRAM usage
 - Added Generation Examples gallery in `README.md` featuring a Chibi Boa Profile setup (200px preview)
-- Formatted configuration files (`ai_profiles.json`) with pretty-print spacing for better readability
+- Formatted configuration files (`sprite_profiles.json`) with pretty-print spacing for better readability
 
 ---
 
@@ -150,4 +150,4 @@
 ---
 
 *See also [README.md](./README.md)*
-*Aseprite Extension changelog → [extension-aseprite-generator/CHANGELOG.md](C:\Users\taksi\AppData\Roaming\Aseprite\extensions\extension-aseprite-generator\CHANGELOG.md)*
+*Aseprite Extension changelog → [extension-aseprite-generator/CHANGELOG.md](../extension-aseprite-generator/CHANGELOG.md)*

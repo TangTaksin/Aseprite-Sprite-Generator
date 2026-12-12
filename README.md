@@ -1,6 +1,6 @@
-# Aseprite AI Generator (AAG)
+# Aseprite Sprite Generator
 
-**Aseprite AI Generator (AAG)** is a bridge that connects local Generative AI (Stable Diffusion) directly with the Aseprite pixel art editor. It converts your text prompts into ready-to-use game sprites within seconds, running 100% locally on your machine's GPU.
+**Aseprite Sprite Generator** is a bridge that connects local Stable Diffusion models directly with the Aseprite pixel art editor. It converts your text prompts into ready-to-use game sprites within seconds, running 100% locally on your machine's GPU.
 
 <img src="sample/Aseprite_Panel.png" alt="Aseprite Extension Panel" width="400">
 
@@ -9,8 +9,8 @@
 ## Key Highlights
 
 * **Local & Private:** All processing is done locally. No images are sent to the cloud, keeping your project assets private and secure.
-* **Professional Pixel Quantization:** Uses high-quality Color Quantization (Median Cut) and Nearest Neighbor scaling to turn AI images into clean, sharp pixel art with customizable palette color counts.
-* **AI Background Removal:** Powered by **BiRefNet**, a high-end background segmentation model that automatically isolates sprites and outputs transparency-ready PNGs.
+* **Professional Pixel Quantization:** Uses high-quality Color Quantization (Median Cut) and Nearest Neighbor scaling to turn generated images into clean, sharp pixel art with customizable palette color counts.
+* **Automatic Background Removal:** Powered by **BiRefNet**, a high-end background segmentation model that automatically isolates sprites and outputs transparency-ready PNGs.
 * **LoRA Support:** Integrates LoRA models to direct artistic styles (e.g., 8-bit, 16-bit, Isometric, or specific artist styles) on top of your base models.
 * **Optimized for SDXL & SD 1.5:** Supports high-quality Stable Diffusion XL models as well as lightweight Stable Diffusion 1.5 models for fast iteration.
 * **Next-Gen GPU Acceleration:** Optimized for NVIDIA RTX GPUs (including Blackwell/RTX 50 Series architecture) with custom configurations for bfloat16 precision, cuDNN benchmarks, and VRAM memory offloading.
@@ -19,7 +19,7 @@
 
 ## Generation Examples
 
-Here are some examples of what you can generate using AAG, along with the prompts and settings used.
+Here are some examples of what you can generate using Aseprite Sprite Generator, along with the prompts and settings used.
 
 | Output Image | Prompt & Settings |
 | :---: | :--- |
@@ -34,29 +34,34 @@ The project features a clean, modular design separating the backend server from 
 
 ### 1. Python Backend Server (Repository Root)
 ```text
-├── sd_server.py              # Main entry point (calls src/api_server.py)
-├── startup_script.py         # Handles dependency installs & setup configuration
-├── Start Server.bat          # Batch script to auto-initialize and run the local API server
-├── Pack Extension.bat        # Packages active Lua extension source files from AppData
-├── requirements.txt          # Python dependencies list
-├── PixelAI.aseprite-extension # The packed installer file for Aseprite
-├── src/                      # Backend Source Code
-│   ├── api_server.py         # Flask REST API endpoints and router logic
-│   ├── models_manager.py     # Model loading, CPU memory caching, and GPU memory offload
-│   └── image_processing.py   # Background removal & pixel art quantization
-├── models/                   # Local Stable Diffusion checkpoint directory (.safetensors / .ckpt)
-├── loras/                    # Local LoRA weights folder for custom pixel art styles
-├── docs/                     # Documentation files (Thai language)
-└── sample/                   # Assets for documentation and examples
+├── sd_server.py                           # Main entry point (calls src/api_server.py)
+├── startup_script.py                      # Handles dependency installs & setup configuration
+├── Start Server.bat                       # Batch script to auto-initialize and run the local API server
+├── Pack Extension.bat                     # Syncs extension source and builds installer package
+├── requirements.txt                       # Python dependencies list
+├── AsepriteSpriteGenerator.aseprite-extension # The packed installer file for Aseprite
+├── src/                                   # Backend Source Code
+│   ├── api_server.py                      # Flask REST API endpoints and router logic
+│   ├── sprite_pipeline.py                 # End-to-end sprite generation pipeline & VRAM safety
+│   ├── models_manager.py                  # Model loading, CPU memory caching, and GPU memory offload
+│   ├── model_inspector.py                 # Fast safetensors header & architecture detection
+│   ├── prompt_encoder.py                  # Dual-CLIP and multi-chunk prompt encoding
+│   ├── image_processing.py                # Background removal & pixel art quantization
+│   └── pixel_snapper.py                   # Vectorized pixel grid snapping and resampling
+├── models/                                # Local Stable Diffusion checkpoint directory (.safetensors / .ckpt)
+├── loras/                                 # Local LoRA weights folder for custom pixel art styles
+├── docs/                                  # Documentation files (Thai language)
+└── sample/                                # Assets for documentation and examples
 ```
 
 ### 2. Aseprite Extension (Lua Source)
 ```text
 ├── package.json              # Aseprite extension metadata manifest
 ├── main.lua                  # Extension menu registration command
-├── local-ui-main.lua         # Main dialog UI layout and canvas cel rendering
+├── local-ui-main.lua         # Main dialog UI layout and status management
 └── libs/                     # Shared Lua helper libraries
     ├── subdialogs.lua        # Settings panels (Models, Advanced, Profiles)
+    ├── canvas-renderer.lua   # Atomic Aseprite canvas layer/cel image placement
     ├── http-client.lua       # Communicates with Flask server
     ├── api-service.lua       # API request wrapper and payload handler
     ├── settings-store.lua    # Load and save profile settings presets
@@ -82,24 +87,24 @@ Before setting up the project, please ensure your system meets the following spe
 ### 1. Initialize Python Backend
 1. Clone this repository to your local drive.
 2. Double-click `Start Server.bat` inside the folder. The script will:
-   * Create a Python virtual environment (`venv/`) if it does not exist.
+   * Create a Python virtual environment (`.venv/`) if it does not exist.
    * Auto-install `PyTorch` (CUDA-supported), `diffusers`, `transformers`, `Flask`, and all image-processing dependencies.
    * Ask you to select your default model (SDXL or SD 1.5) and prompt you to run in Online Mode on the first startup to download the models.
 3. Once downloaded and loaded, you will see a text confirmation: **Server ready!** Keep this window open during your Aseprite sessions.
 
 ### 2. Install Aseprite Extension
 
-1. Simply double-click the **`PixelAI.aseprite-extension`** file located in the root of this repository.
+1. Simply double-click the **`AsepriteSpriteGenerator.aseprite-extension`** file located in the root of this repository.
 2. Aseprite will launch and prompt you to install the extension automatically. Click **Install**.
 3. Restart Aseprite to complete the setup.
 
-Once installed, you can launch the plugin via **File > Local AI Generator**. Simply enter your prompt and click **Generate** to create pixel art directly on your canvas!
+Once installed, you can launch the plugin via **File > Aseprite Sprite Generator**. Simply enter your prompt and click **Generate** to create pixel art directly on your canvas!
 
 ---
 
 ## Adding Custom Models & LoRAs
 
-You can easily expand AAG by adding custom models (Checkpoints) and style adapters (LoRAs) downloaded from platforms like Hugging Face or [Civitai](https://civitai.com/).
+You can easily expand Aseprite Sprite Generator by adding custom models (Checkpoints) and style adapters (LoRAs) downloaded from platforms like Hugging Face or [Civitai](https://civitai.com/).
 
 ### 1. Adding Custom Checkpoints
 Place your Stable Diffusion base models (e.g., SD 1.5, SDXL, or Pony/Illustrious-based checkpoints) inside the `models/` directory:
@@ -136,7 +141,7 @@ loras/
 ## Credits & Acknowledgments
 
 This project is an enhanced and modularized development of the original works by:
-* **Original Creator:** [Red335](https://red335.itch.io/pixelai-local-ai-directly-in-aseprite) (Creator of **PixelAI**).
+* **Original Creator:** [Red335](https://red335.itch.io/) (Creator of the original local diffusion extension for Aseprite).
 
 ---
 
