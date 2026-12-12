@@ -1,31 +1,27 @@
 # Aseprite Sprite Generator - Python Dependencies
-# Install with: pip install -r requirements.txt
+# Used by startup_script.py (Online mode). Manual install:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+#   pip install -r requirements.txt
+# torch / torchvision are installed separately from the CUDA 13.0 index (not listed here).
 
-# Core PyTorch / ML libraries
-torch>=2.0.0
-torchvision>=0.15.0
-
-# Diffusion and model libraries
-diffusers>=0.38.0
-transformers>=4.57.6
-accelerate>=1.13.0
-safetensors>=0.8.0rc0
-peft>=0.11.0
-huggingface-hub>=0.25.0
+# Diffusion and model libraries (pinned to prevent compatibility conflicts)
+diffusers==0.38.0
+transformers==4.57.6
+safetensors==0.8.0rc0
+accelerate==1.13.0
+huggingface-hub==0.36.2
+peft
+sentencepiece
 
 # Image processing and vision models
-pillow>=9.5.0
-opencv-python>=4.8.0
-numpy>=1.24.0
-timm>=0.9.0
-kornia>=0.7.0
-einops>=0.7.0
-sentencepiece>=0.1.99
+pillow
+opencv-python
+numpy
+timm
+kornia
+einops
 
 # Web server
-flask>=2.3.0
-flask-cors>=4.0.0
-psutil>=5.9.0
-
-# Optional: For better performance
-# xformers>=0.0.20
+flask
+flask-cors
+psutil

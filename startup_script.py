@@ -42,10 +42,10 @@ def print_section(title):
 
 
 def check_python_version():
-    """Verify that Python version meets requirements (Target: >= 3.8)"""
+    """Verify that Python version meets requirements (Target: >= 3.10)"""
     version = sys.version_info
 
-    if version.major < 3 or (version.major == 3 and version.minor < 8):
+    if version.major < 3 or (version.major == 3 and version.minor < 10):
         print("❌ Python version is too old for this system.")
         print(f"   Current version: {version.major}.{version.minor}.{version.micro}")
         print("   Please use Python 3.10.x or newer (recommended 3.10+)")
@@ -92,26 +92,10 @@ def install_dependencies():
 
         # Install diffusion and ML libraries (pinned versions to prevent compatibility conflicts)
         print("\n📚 Installing diffusion libraries and supplementary systems...")
-        other_requirements = [
-            "diffusers==0.38.0",
-            "transformers==4.57.6",
-            "safetensors==0.8.0rc0",
-            "accelerate==1.13.0",
-            "huggingface-hub==0.36.2",
-            "flask",
-            "flask-cors",
-            "sentencepiece",
-            "kornia",
-            "einops",
-            "pillow",
-            "peft",
-            "opencv-python",
-            "timm",
-            "numpy",
-            "psutil",
-        ]
-
-        subprocess.check_call([sys.executable, "-m", "pip", "install"] + other_requirements)
+        requirements_file = Path(__file__).resolve().parent / "requirements.txt"
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", "-r", str(requirements_file)]
+        )
 
         print("\n✅ All libraries installed successfully!")
         return True
