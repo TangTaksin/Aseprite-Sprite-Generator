@@ -50,7 +50,6 @@ The project features a clean, modular design separating the backend server from 
 │   └── pixel_snapper.py                   # Vectorized pixel grid snapping and resampling
 ├── models/                                # Local Stable Diffusion checkpoint directory (.safetensors / .ckpt)
 ├── loras/                                 # Local LoRA weights folder for custom pixel art styles
-├── docs/                                  # Documentation files (Thai language)
 └── sample/                                # Assets for documentation and examples
 ```
 
