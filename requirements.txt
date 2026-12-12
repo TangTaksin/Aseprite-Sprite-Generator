@@ -1,7 +1,7 @@
-# Local AI Generator for Aseprite - Python Dependencies
+# Aseprite Sprite Generator - Python Dependencies
 # Install with: pip install -r requirements.txt
 
-# Core AI/ML libraries
+# Core PyTorch / ML libraries
 torch>=2.0.0
 torchvision>=0.15.0
 

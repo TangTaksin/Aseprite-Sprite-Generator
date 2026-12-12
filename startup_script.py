@@ -1,33 +1,37 @@
 #!/usr/bin/env python3
 """
-Local AI Generator for Aseprite
-Dynamic Versioning
+Aseprite Sprite Generator
+Startup & Dependency Management Script
 """
 
-import sys
 import os
-import subprocess
-import shutil
-import glob
 from pathlib import Path
+import subprocess
+import sys
+from typing import List, Optional
 
-def get_version():
-    try:
-        version_file = Path(__file__).parent / "src" / "version.py"
-        if version_file.exists():
-            with open(version_file, "r", encoding="utf-8") as f:
-                for line in f:
-                    if line.startswith("__version__"):
-                        return line.split("=")[1].strip().strip('"').strip("'")
-    except Exception:
-        pass
-    return "1.0.6"
+try:
+    from src.version import __version__
+except Exception:
+    __version__ = "1.0.8"
 
-__version__ = get_version()
+
+def _scan_local_models() -> List[str]:
+    """ค้นหาไฟล์โมเดล .safetensors และ .ckpt ในโฟลเดอร์ models/ (รวมโฟลเดอร์ย่อย)"""
+    if not os.path.isdir("models"):
+        return []
+    found: List[str] = []
+    for root, _, files in os.walk("models"):
+        for f in sorted(files):
+            if f.lower().endswith((".safetensors", ".ckpt")):
+                rel_path = os.path.relpath(os.path.join(root, f), "models")
+                found.append(rel_path.replace("\\", "/"))
+    return sorted(found)
+
 
 def print_banner():
     print("\n" + "=" * 60)
-    print(f"🎮 LOCAL AI GENERATOR FOR ASEPRITE v{__version__}")
+    print(f"🎮 ASEPRITE SPRITE GENERATOR v{__version__}")
     print("=" * 60)
 
 
@@ -63,65 +67,64 @@ def install_dependencies():
     print("\n📋 Managing internal library dependencies")
     print("-" * 30)
 
-    # Upgrade pip
-    print("📦 Upgrading pip...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "pip"])
+    try:
+        # Upgrade pip
+        print("📦 Upgrading pip...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "pip"])
 
-    # Install PyTorch
-    print("\n🔥 Installing PyTorch (CUDA 13.0)")
-    torch_packages = [
-        "torch",
-        "torchvision",
-    ]
-    subprocess.check_call(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            *torch_packages,
-            "--index-url",
-            "https://download.pytorch.org/whl/cu130",
+        # Install PyTorch
+        print("\n🔥 Installing PyTorch (CUDA 13.0)")
+        torch_packages = [
+            "torch",
+            "torchvision",
         ]
-    )
+        subprocess.check_call(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                *torch_packages,
+                "--index-url",
+                "https://download.pytorch.org/whl/cu130",
+            ]
+        )
 
-    # Install AI libraries (pinned versions to prevent compatibility conflicts)
-    print("\n📚 Installing AI libraries and supplementary systems...")
-    other_requirements = [
-        "diffusers==0.38.0",
-        "transformers==4.57.6",
-        "safetensors==0.8.0rc0",
-        "accelerate==1.13.0",
-        "huggingface-hub==0.36.2",
-        "flask",
-        "flask-cors",
-        "sentencepiece",
-        "kornia",
-        "einops",
-        "pillow",
-        "peft",
-        "opencv-python",
-        "timm",
-        "numpy",
-        "psutil",
-    ]
+        # Install diffusion and ML libraries (pinned versions to prevent compatibility conflicts)
+        print("\n📚 Installing diffusion libraries and supplementary systems...")
+        other_requirements = [
+            "diffusers==0.38.0",
+            "transformers==4.57.6",
+            "safetensors==0.8.0rc0",
+            "accelerate==1.13.0",
+            "huggingface-hub==0.36.2",
+            "flask",
+            "flask-cors",
+            "sentencepiece",
+            "kornia",
+            "einops",
+            "pillow",
+            "peft",
+            "opencv-python",
+            "timm",
+            "numpy",
+            "psutil",
+        ]
 
-    subprocess.check_call([sys.executable, "-m", "pip", "install"] + other_requirements)
+        subprocess.check_call([sys.executable, "-m", "pip", "install"] + other_requirements)
 
-    print("\n✅ All libraries installed successfully!")
-    return True
+        print("\n✅ All libraries installed successfully!")
+        return True
+    except subprocess.CalledProcessError as e:
+        print(f"\n❌ Dependency installation command failed (exit code {e.returncode}): {e}")
+        return False
 
 
-def select_startup_model():
+def select_startup_model() -> Optional[str]:
     """Interactively select the startup model"""
     print_section("Base Model Selection")
 
-    # Fetch locally downloaded checkpoints from models directory
-    local_models = []
-    if os.path.exists("models"):
-        local_models = [
-            f for f in os.listdir("models") if f.endswith((".safetensors", ".ckpt"))
-        ]
+    local_models = _scan_local_models()
 
     models = [
         {
@@ -167,7 +170,7 @@ def select_startup_model():
                 return selected
             elif choice == idx:
                 print("✅ No model will be loaded at startup.")
-                return "none"
+                return None
             else:
                 print(f"❌ Invalid choice. Please enter a value between 1 and {idx}.")
         except ValueError:
@@ -178,7 +181,7 @@ def configure_offline_mode():
     print_section("Network Configuration")
 
     os.makedirs("models", exist_ok=True)
-    local_files = glob.glob("models/*.safetensors") + glob.glob("models/*.ckpt")
+    local_files = _scan_local_models()
 
     standard_models = [
         "stabilityai/stable-diffusion-xl-base-1.0",
@@ -200,15 +203,15 @@ def configure_offline_mode():
             ):
                 cached_standard_models.append(m_id)
 
-    print(f"📦 Local resources status:")
-    print(f"   • Local files (.safetensors): {len(local_files)} files")
+    print("📦 Local resources status:")
+    print(f"   • Local files (.safetensors/.ckpt): {len(local_files)} files")
 
     if cached_standard_models:
-        print(f"   • Standard models ready offline:")
+        print("   • Standard models ready offline:")
         for m in cached_standard_models:
             print(f"      ✅ {m.split('/')[-1]}")
     else:
-        print(f"   • Standard models: ❌ Not found in cache (Online mode required to download)")
+        print("   • Standard models: ❌ Not found in cache (Online mode required to download)")
 
     print("-" * 45)
 
@@ -291,6 +294,7 @@ def main():
             cont = input("Do you want to try running in Offline Mode anyway? [y/N]: ").lower()
             if cont not in ["y", "yes"]:
                 sys.exit(1)
+            offline_mode = True
     else:
         print("\n🔌 Offline Mode: Skipping library check for faster startup")
 
@@ -306,10 +310,10 @@ def main():
         print("=" * 60)
         run_server(default_model_to_load=chosen_model, offline=offline_mode)
 
-    except Exception as e:
+    except Exception:
         import traceback
 
-        print(f"\n❌ An error occurred:")
+        print("\n❌ An error occurred:")
         traceback.print_exc()
         input("\nPress Enter to exit...")
         sys.exit(1)

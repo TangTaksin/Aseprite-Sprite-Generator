@@ -1,22 +1,23 @@
 @echo off
+chcp 65001 >nul
 setlocal enabledelayedexpansion
 
-:: Local AI Generator - Optimized Setup & Run Script
-:: =====================================================
+REM ===================================================================
+REM Aseprite Sprite Generator - Modernized Setup and Run Script (Powered by uv)
+REM ===================================================================
 
 echo.
 echo ========================================================
-echo    Local AI Generator for Aseprite - Auto Setup
+echo    Aseprite Sprite Generator [Powered by uv]
 echo ========================================================
 echo.
 
-:: 🔒 ป้องกันปัญหา Path มีช่องว่าง
 set "SCRIPT_DIR=%~dp0"
 cd /d "%SCRIPT_DIR%"
 
 echo Current directory: %SCRIPT_DIR%
 
-:: [1/4] Check required files
+REM [1/4] Check required files
 echo [1/4] Checking required files...
 if not exist "startup_script.py" (
     echo [ERROR] startup_script.py not found.
@@ -38,48 +39,56 @@ if not exist "sd_server.py" (
     echo [OK] sd_server.py found
 )
 
-:: [2/4] Check Python installation & version (AI libs require 3.10+)
-echo [2/4] Checking Python installation...
-python --version >nul 2>&1
-if %errorlevel% neq 0 (
-    echo [ERROR] Python not found in PATH.
-    echo Please install Python 3.10+ from https://python.org
-    echo IMPORTANT: Check "Add Python to PATH" during install.
-    pause
-    exit /b 1
-)
-
-:: ตรวจสอบเวอร์ชัน Python อย่างปลอดภัยผ่าน Python เอง
-python -c "import sys; exit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1
-if %errorlevel% neq 0 (
-    echo [WARN] Python 3.10+ is required for PyTorch/Diffusers.
-    echo Found: 
-    python --version
-    echo Installation may fail. Please upgrade Python.
-    pause
-    exit /b 1
-)
-echo [OK] Python version compatible
-
-:: [3/4] Virtual Environment
-echo [3/4] Setting up virtual environment...
-if exist "venv\Scripts\activate.bat" (
-    echo [OK] Virtual environment exists
+REM [2/4] Check uv installation and Python 3.12 environment
+echo [2/4] Checking environment manager...
+where uv >nul 2>&1
+if !errorlevel! equ 0 (
+    echo [OK] uv detected
+    set "USE_UV=1"
 ) else (
-    echo Creating venv...
-    python -m venv venv
+    echo [WARN] uv not found in PATH. Falling back to system python...
+    set "USE_UV=0"
+    python --version >nul 2>&1
     if !errorlevel! neq 0 (
-        echo [ERROR] Failed to create venv. Try running as Administrator.
+        echo [ERROR] Neither uv nor system Python found in PATH.
+        echo Please install uv or Python 3.10+
         pause
         exit /b 1
     )
-    echo [OK] Virtual environment created
 )
 
-:: [4/4] Directories
-echo [4/4] Creating directories...
+REM [3/4] Virtual Environment Setup (.venv)
+echo [3/4] Setting up virtual environment...
+set "VENV_DIR=.venv"
+
+if not exist "%VENV_DIR%\Scripts\activate.bat" (
+    if "!USE_UV!"=="1" (
+        echo [INFO] Creating .venv with Python 3.12 via uv...
+        uv venv --seed --python 3.12 "%VENV_DIR%"
+        if !errorlevel! neq 0 (
+            echo [ERROR] Failed to create .venv with uv.
+            pause
+            exit /b 1
+        )
+    ) else (
+        echo [INFO] Creating .venv with system python...
+        python -m venv "%VENV_DIR%"
+        if !errorlevel! neq 0 (
+            echo [ERROR] Failed to create .venv.
+            pause
+            exit /b 1
+        )
+    )
+    echo [OK] Virtual environment created successfully
+) else (
+    echo [OK] Virtual environment %VENV_DIR% ready
+)
+
+REM [4/4] Directories
+echo [4/4] Checking directory structure...
 if not exist "loras" mkdir loras
 if not exist "models" mkdir models
+if not exist "cache" mkdir cache
 echo [OK] Directories ready
 
 echo.
@@ -88,7 +97,7 @@ echo              Setup Complete! Starting Server...
 echo ========================================================
 echo.
 
-call venv\Scripts\activate.bat
+call "%VENV_DIR%\Scripts\activate.bat"
 if !errorlevel! neq 0 (
     echo [ERROR] Failed to activate venv.
     pause
@@ -96,11 +105,9 @@ if !errorlevel! neq 0 (
 )
 
 echo [INFO] Running startup_script.py...
-echo [INFO] First run will install dependencies. This may take a few minutes.
+echo [INFO] First run will initialize model and dependencies.
 echo.
 
-:: 💡 ใช้ python เพื่อแสดง progress ตอนติดตั้ง dependencies
-:: หลังติดตั้งเสร็จแล้ว หากต้องการรันแบบไม่มี Console ให้เปลี่ยนเป็น: pythonw startup_script.py
 python startup_script.py
 
 echo.
