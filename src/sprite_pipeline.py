@@ -28,6 +28,7 @@ from src.model_inspector import (
     is_sdxl_model,
 )
 from src.models_manager import ModelManager
+from src.sprite_cleanup import check_sprite, remove_stray_pixels
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +61,8 @@ class SpriteGenerationSpec:
     remove_background: bool = False
     remove_background_threshold: float = 0.5
     fast_cfg: bool = False
+    palette: Optional[List[List[int]]] = None
+    remove_stray_pixels: bool = False
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SpriteGenerationSpec":
@@ -81,6 +84,8 @@ class SpriteGenerationSpec:
             remove_background=bool(data.get("remove_background", False)),
             remove_background_threshold=float(data.get("remove_background_threshold", 0.5)),
             fast_cfg=bool(data.get("fast_cfg", False)),
+            palette=data.get("palette"),
+            remove_stray_pixels=bool(data.get("remove_stray_pixels", False)),
         )
 
     def validate(self) -> None:
@@ -89,10 +94,20 @@ class SpriteGenerationSpec:
             raise ValueError("Prompt is required")
         if not 2 <= self.colors <= 256:
             raise ValueError("Color count must be between 2 and 256")
+        if self.palette is not None and not self._is_valid_palette(self.palette):
+            raise ValueError("Palette must be a list of 1 to 256 [r, g, b] colors")
         if self.pixel_width < 1 or self.pixel_height < 1:
             raise ValueError("Sprite dimensions must be greater than 0")
         if min(self.width, self.height) < 8 or self.width % 8 or self.height % 8:
             raise ValueError("Image dimensions must be positive multiples of 8")
+
+    @staticmethod
+    def _is_valid_palette(palette: Any) -> bool:
+        return isinstance(palette, list) and 1 <= len(palette) <= 256 and all(
+            isinstance(color, list) and len(color) == 3
+            and all(type(channel) is int and 0 <= channel <= 255 for channel in color)
+            for color in palette
+        )
 
 
 @dataclass
@@ -107,6 +122,7 @@ class GeneratedSpriteResult:
     prompt: str
     generation_time: float
     warnings: List[str] = field(default_factory=list)
+    checks: Dict[str, Any] = field(default_factory=dict)
 
 
 class SpritePipeline:
@@ -201,28 +217,42 @@ class SpritePipeline:
 
         image = raw_image
         warnings: List[str] = []
+        background_removed = False
         if spec.remove_background:
             log.info("SpritePipeline: Removing background (threshold=%.2f)...", spec.remove_background_threshold)
+            self.model_manager.make_room_for_segmentation()
             try:
                 image = self.image_processor.remove_background(
                     image,
                     threshold=spec.remove_background_threshold,
+                    keep_on_gpu=not self.model_manager.low_vram,
                 )
+                background_removed = True
             except Exception as e:
                 log.error("Background removal failed: %s", e, exc_info=True)
                 warnings.append(f"Background removal failed: {e}")
 
         log.info(
-            "SpritePipeline: Converting to Pixel Art (%dx%d, %d colors)...",
+            "SpritePipeline: Converting to Pixel Art (%dx%d, %d colors%s)...",
             spec.pixel_width,
             spec.pixel_height,
-            spec.colors,
+            len(spec.palette) if spec.palette else spec.colors,
+            ", locked palette" if spec.palette else "",
         )
         pixel_image = self.image_processor.process_for_pixel_art(
             image,
             target_size=(spec.pixel_width, spec.pixel_height),
             colors=spec.colors,
+            palette=spec.palette,
         )
+
+        removed_pixels = 0
+        if spec.remove_stray_pixels:
+            pixel_image, removed_pixels = remove_stray_pixels(pixel_image)
+        checks, problems = check_sprite(pixel_image, spec.colors, spec.palette, background_removed)
+        checks["removed_pixels"] = removed_pixels
+        warnings.extend(problems)
+        log.info("SpritePipeline: Checks %s", checks)
 
         img_base64 = self.image_processor.image_to_base64(pixel_image)
         generation_time = time.time() - start_time
@@ -245,4 +275,5 @@ class SpritePipeline:
             prompt=spec.prompt,
             generation_time=generation_time,
             warnings=warnings,
+            checks=checks,
         )

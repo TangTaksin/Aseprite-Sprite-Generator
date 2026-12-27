@@ -1,7 +1,7 @@
 import base64
 import gc
 import logging
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -98,17 +98,18 @@ class ImageProcessor:
         self,
         pil_image: Image.Image,
         threshold: float = 0.5,
+        keep_on_gpu: bool = True,
     ) -> Image.Image:
         """Removes the background of the image using BiRefNet.
 
-        Keeps BiRefNet resident on GPU when sufficient VRAM (>10GB total, >2.5GB free) to save
+        With `keep_on_gpu`, BiRefNet stays on the GPU while more than 2.5 GB is free, which saves
         200-350ms of CPU-GPU transfer overhead per sprite generation.
         """
         auto_offload = True
-        if torch.cuda.is_available():
+        if keep_on_gpu and torch.cuda.is_available():
             try:
-                free_b, total_b = torch.cuda.mem_get_info()
-                auto_offload = total_b < 10 * (1024**3) or free_b < 2.5 * (1024**3)
+                free_b, _ = torch.cuda.mem_get_info()
+                auto_offload = free_b < 2.5 * (1024**3)
             except Exception as e:
                 log.debug("Could not read free VRAM: %s", e)
 
@@ -165,8 +166,12 @@ class ImageProcessor:
         image: Image.Image,
         target_size: Tuple[int, int] = (64, 64),
         colors: int = 16,
+        palette: Optional[Sequence[Sequence[int]]] = None,
     ) -> Image.Image:
-        """Convert an image into a target_size sprite using at most `colors` colors (preserving transparency)."""
+        """Convert an image into a target_size sprite, keeping transparency.
+
+        Uses at most `colors` colors, or only the colors in `palette` when it is given.
+        """
         if colors < 2:
             raise ValueError("Number of colors must be greater than or equal to 2")
 
@@ -175,7 +180,10 @@ class ImageProcessor:
             image = image.convert("RGBA")
             alpha = image.getchannel("A")
 
-        sprite, sprite_alpha = pixelize(image.convert("RGB"), alpha, target_size, colors)
+        sprite, sprite_alpha = pixelize(
+            image.convert("RGB"), alpha, target_size, colors,
+            palette=np.array(palette, np.uint8) if palette else None,
+        )
         if sprite_alpha is not None:
             sprite.putalpha(sprite_alpha)
         return sprite

@@ -143,6 +143,7 @@ def generate() -> Tuple[Any, int]:
                 "prompt": result.prompt,
                 "generation_time": result.generation_time,
                 "warnings": result.warnings,
+                "checks": result.checks,
             }), 200
 
         except InterruptedError as e:

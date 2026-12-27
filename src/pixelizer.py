@@ -10,6 +10,10 @@ _SAMPLE_SIZE = 128
 _KMEANS_ROUNDS = 12
 _MERGE_STEP = 0.02
 _WEIGHT_POWER = 0.75
+_BACKGROUND_STEP = 0.02
+PLAIN_BORDER_SHARE = 0.6
+_DARK_LINE_WEIGHT = 1.5
+_GRID_SHIFT_GAIN = 1.25
 
 _RGB_TO_LMS = np.array([
     [0.4122214708, 0.5363325363, 0.0514459929],
@@ -32,6 +36,11 @@ def _to_oklab(rgb: np.ndarray) -> np.ndarray:
 
 def _squared_distances(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.maximum((a * a).sum(1)[:, None] + (b * b).sum(1)[None] - 2 * a @ b.T, 0)
+
+
+def color_distances(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Perceptual distance between every color in a (N, 3) and b (M, 3)."""
+    return np.sqrt(_squared_distances(_to_oklab(a.astype(np.float64)), _to_oklab(b.astype(np.float64))))
 
 
 def build_palette(pixels: np.ndarray, colors: int) -> np.ndarray:
@@ -79,7 +88,10 @@ def apply_palette(pixels: np.ndarray, palette: np.ndarray) -> np.ndarray:
 
 
 def _dominant_colors(rgb: np.ndarray, cells: np.ndarray, opaque: np.ndarray, cell_count: int) -> np.ndarray:
-    """Compute the mean color of the dominant color cluster in each cell, ignoring transparent background pixels."""
+    """Compute the mean color of the dominant color cluster in each cell, ignoring transparent background pixels.
+
+    Shades darker than their cell count for more, so thin outlines survive.
+    """
     height, width, _ = rgb.shape
     ys = np.arange(min(_SAMPLE_SIZE, height)) * height // min(_SAMPLE_SIZE, height)
     xs = np.arange(min(_SAMPLE_SIZE, width)) * width // min(_SAMPLE_SIZE, width)
@@ -88,20 +100,81 @@ def _dominant_colors(rgb: np.ndarray, cells: np.ndarray, opaque: np.ndarray, cel
     reference.putpalette(palette.tobytes())
     shades = np.asarray(Image.fromarray(rgb).quantize(palette=reference, dither=Image.Dither.NONE)).reshape(-1)
 
-    keys = (cells * 256 + shades)[opaque]
+    shade_count = len(palette)
+    keys = (cells * shade_count + shades)[opaque]
     flat = rgb.reshape(-1, 3)[opaque]
-    counts = np.bincount(keys, minlength=cell_count * 256)
-    winners = counts.reshape(cell_count, 256).argmax(1) + np.arange(cell_count) * 256
+    counts = np.bincount(keys, minlength=cell_count * shade_count)
+    votes = counts.reshape(cell_count, shade_count)
+    lightness = _to_oklab(palette.astype(np.float64))[:, 0]
+    average = votes @ lightness / np.maximum(votes.sum(1), 1)
+    weights = 1 + _DARK_LINE_WEIGHT * np.maximum(average[:, None] - lightness, 0)
+    winners = (votes * weights).argmax(1) + np.arange(cell_count) * shade_count
     totals = np.maximum(counts[winners], 1)
     return np.stack([
-        np.rint(np.bincount(keys, flat[:, channel], cell_count * 256)[winners] / totals) for channel in range(3)
+        np.rint(np.bincount(keys, flat[:, channel], cell_count * shade_count)[winners] / totals) for channel in range(3)
     ], axis=1).astype(np.uint8)
 
 
+def _cell_positions(rgb: np.ndarray, axis: int, cells: int) -> np.ndarray:
+    """Assign each column (axis 1) or row (axis 0) to a cell.
+
+    The grid moves by up to half a cell only when color changes line up clearly better there.
+    """
+    length = rgb.shape[axis]
+    changes = np.abs(np.diff(rgb.astype(np.int32), axis=axis)).sum(axis=(1 - axis, 2))
+    starts = -(-np.arange(cells + 1) * length // cells)
+
+    def strength(shift: int) -> float:
+        edges = starts + shift - 1
+        return float(changes[edges[(edges >= 0) & (edges < length - 1)]].mean())
+
+    reach = length // cells // 2
+    shift = 0
+    if reach:
+        best = max(range(-reach, reach + 1), key=strength)
+        if strength(best) > strength(0) * _GRID_SHIFT_GAIN:
+            shift = best
+    return np.clip((np.arange(length) - shift) * cells // length, 0, cells - 1)
+
+
+def border_mask(height: int, width: int) -> np.ndarray:
+    """Mark the outermost pixels of an image."""
+    mask = np.ones((height, width), bool)
+    mask[1:-1, 1:-1] = False
+    return mask
+
+
+def _flatten_background(pixels: np.ndarray, visible: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Give a plain background one exact color, because AI backgrounds vary slightly and turn into speckles.
+
+    The background is the color shared by most of the image border. Images without one are returned unchanged.
+    """
+    border = border_mask(height, width).reshape(-1)
+    shown = border & visible
+    if shown.sum() < border.sum() * PLAIN_BORDER_SHARE:
+        return pixels
+    lab = _to_oklab(pixels.astype(np.float64))
+    distance = np.sqrt(_squared_distances(lab, np.median(lab[shown], axis=0)[None])[:, 0])
+    background = visible & (distance < _BACKGROUND_STEP)
+    if (background & border).sum() < border.sum() * PLAIN_BORDER_SHARE:
+        return pixels
+    shades, counts = np.unique(pixels[background], axis=0, return_counts=True)
+    flat = pixels.copy()
+    flat[background] = shades[counts.argmax()]
+    return flat
+
+
 def pixelize(
-    image: Image.Image, alpha: Optional[Image.Image], size: Tuple[int, int], colors: int
+    image: Image.Image,
+    alpha: Optional[Image.Image],
+    size: Tuple[int, int],
+    colors: int,
+    palette: Optional[np.ndarray] = None,
 ) -> Tuple[Image.Image, Optional[Image.Image]]:
-    """Downscale an RGB image and binary alpha mask (0/255) to `size` using at most `colors` colors."""
+    """Downscale an RGB image and binary alpha mask (0/255) to `size` using at most `colors` colors.
+
+    A given `palette` (N, 3) is used as is and `colors` is ignored.
+    """
     width, height = size
     source = (max(image.width, width), max(image.height, height))
     if source != image.size:
@@ -109,16 +182,19 @@ def pixelize(
         alpha = alpha.resize(source, Image.Resampling.NEAREST) if alpha is not None else None
 
     rgb = np.asarray(image)
-    columns = np.arange(image.width) * width // image.width
-    rows = np.arange(image.height) * height // image.height
+    columns = _cell_positions(rgb, 1, width)
+    rows = _cell_positions(rgb, 0, height)
     cells = (rows[:, None] * width + columns[None]).reshape(-1)
     count = width * height
     opaque = np.ones(cells.size, bool) if alpha is None else np.asarray(alpha).reshape(-1) >= 128
 
     visible = np.bincount(cells[opaque], minlength=count) * 2 >= np.bincount(cells, minlength=count)
     pixels = _dominant_colors(rgb, cells, opaque, count)
+    pixels = _flatten_background(pixels, visible, width, height)
     if visible.any():
-        pixels[visible] = apply_palette(pixels[visible], build_palette(pixels[visible], colors))
+        if palette is None:
+            palette = build_palette(pixels[visible], colors)
+        pixels[visible] = apply_palette(pixels[visible], palette)
     pixels[~visible] = 0
 
     sprite = Image.fromarray(pixels.reshape(height, width, 3))
