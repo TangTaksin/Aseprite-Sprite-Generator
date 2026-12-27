@@ -1,6 +1,58 @@
-# Changelog — Aseprite AI Generator (AAG)
+# Changelog — Aseprite Sprite Generator
 
 ## Python Server
+
+### [1.1.0] — 2026-12-27
+
+#### Added
+- Ready-to-use zip for GitHub Releases with `uv.exe` included; Python does not need to be installed.
+- First-run setup (`launcher.py`): checks the GPU and driver, offers to download Pony Diffusion V6 XL (resumable, SHA-256 checked) and to install the extension.
+- Low VRAM mode for cards with less than 12 GB: text encoders stay in RAM, images are decoded in tiles and the UNet makes room for background removal.
+- The launcher warns when the graphics card is too old for the included PyTorch.
+- `/generate` accepts `palette`, a list of `[r, g, b]` colors to use instead of building a palette.
+- `/generate` accepts `remove_stray_pixels`: removes single pixels that match none of their neighbors, but keeps rare colors that stand out, such as eyes and jewelry.
+- `/generate` returns `checks`: number of colors, transparent share, edges the subject touches and pixels removed. Unexpected results are added to `warnings`.
+- Thin dark lines survive downscaling better, and the grid follows images whose pixels start off the corner.
+- Plain backgrounds are saved as one exact color. Slight variations in the AI image used to become speckles of nearly identical shades.
+- The last used model and LoRA load in the background when the server starts.
+- VRAM is freed after 10 minutes without use.
+- `.github/workflows/release.yml` builds a draft release when a `v*` tag is pushed.
+- `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+- Added `src/model_inspector.py` for fast architecture detection from the safetensors header.
+- Added `src/sprite_pipeline.py` (`SpritePipeline`) orchestrating generate → background removal → quantize/snap.
+- Added `src/prompt_encoder.py` (`PromptEncoder`) with batched prompt encoding.
+- Added one unit test file per module in `tests/`.
+
+- Added v-prediction checkpoint support (e.g. NoobAI v-pred), detected from the safetensors header.
+- LoRAs are fused into the model while in use (about 12% faster). Needs about 5-6 GB of free RAM plus a 2 GB reserve; otherwise the LoRA runs unfused as before.
+- Added the `fast_cfg` option to `/generate`: skips CFG for the last 40% of steps (about 20% faster on top of fusing).
+- `/bootstrap` now returns `model_families` and `lora_families` (Pony, Illustrious, NoobAI, SDXL, SD1.5), read from LoRA metadata and checkpoint weights.
+- `/generate` now returns `warnings`; if background removal fails, the image is still returned.
+
+#### Changed
+- New sprite conversion (`src/pixelizer.py`): each pixel uses the dominant color of its area instead of one sharpened sample, and the palette keeps the colors of small details. Old seeds give the same picture with cleaner colors.
+- Removed the Online/Offline and model questions at startup. Local files are used first; the internet is only used for missing files.
+- Libraries are locked in `pyproject.toml` and `uv.lock`, replacing `requirements.txt` and `startup_script.py`.
+- Models are kept in RAM based on free memory instead of a fixed limit of two.
+- Hugging Face models and LoRAs are listed only if they are already downloaded.
+- The BiRefNet revision is pinned because it runs code from its repository.
+- Disabled cuDNN benchmark: it added about 4s per server start with no gain in steps/s.
+- Invalid colors or sizes are rejected before the model runs instead of after.
+- Refactored `api_server.py`, `models_manager.py` and `image_processing.py` around the new modules.
+- Rebranded project, docs and extension package to `AsepriteSpriteGenerator.aseprite-extension`; simplified `README.md`.
+
+#### Fixed
+- Cancelling while a model is still loading no longer generates the image afterwards.
+- A missing model or LoRA file now gives a clear message instead of a long download attempt.
+- Switching LoRA or strength no longer reuses prompt embeddings from the previous LoRA.
+- LoRA strength now also applies to the text encoder for prompts over 77 tokens (old seeds may differ when strength is not 1.0).
+- Cycling through three models no longer reloads each one from disk.
+
+#### Removed
+- Removed pixel snapping: the tested pixel art LoRAs already draw on the grid, and it could drop a row of pixels.
+- Removed the unused `opencv-python` dependency and all code comments.
+- Removed `CONTEXT.md` and the `docs/` folder.
+- Removed unused routes `/models`, `/loras`, `/load_model`, `/offload_segmentation` (use `/bootstrap` and `/generate`), and CORS with the `flask-cors` dependency.
 
 ### [1.0.8] — 2026-07-12
 
@@ -23,10 +75,10 @@
 ### [1.0.6] — 2026-06-25
 
 #### Added
-- Integrated Sprite Fusion Pixel Snapper grid-snapping algorithm into [src/image_processing.py](file:///D:/Aseprite-AI-Generator/src/image_processing.py) for cleaning up sub-pixel rendering (mixels) in AI-generated pixel art
-- Added support for `pixel_snapping` and `pixel_size` parameters in the `/generate` endpoint in [src/api_server.py](file:///D:/Aseprite-AI-Generator/src/api_server.py)
-- Added default values for `pixel_snapping` and `pixel_size_override` in the Aseprite Extension configuration ([libs/settings-store.lua](file:///C:/Users/taksi/AppData/Roaming/Aseprite/extensions/extension-aseprite-generator/libs/settings-store.lua))
-- Added custom controls (Enable Pixel Snapping checkbox and Pixel Size Override numeric input) to the Aseprite Extension Advanced Settings dialog ([local-ui-main.lua](file:///C:/Users/taksi/AppData/Roaming/Aseprite/extensions/extension-aseprite-generator/local-ui-main.lua))
+- Integrated Sprite Fusion Pixel Snapper grid-snapping algorithm into [src/image_processing.py](src/image_processing.py) for cleaning up sub-pixel rendering (mixels) in generated pixel art
+- Added support for `pixel_snapping` and `pixel_size` parameters in the `/generate` endpoint in [src/api_server.py](src/api_server.py)
+- Added default values for `pixel_snapping` and `pixel_size_override` in the Aseprite Extension configuration (`libs/settings-store.lua`)
+- Added custom controls (Enable Pixel Snapping checkbox and Pixel Size Override numeric input) to the Aseprite Extension Advanced Settings dialog (`local-ui-main.lua`)
 
 #### Changed
 - Optimized background removal preprocessor resolution to `1024x1024` for BiRefNet to achieve high-fidelity edges and cleaner background isolation
@@ -94,7 +146,7 @@
 - Enable bfloat16 precision when GPU supports it
 - Added VAE Slicing & Tiling to reduce VRAM usage
 - Added Generation Examples gallery in `README.md` featuring a Chibi Boa Profile setup (200px preview)
-- Formatted configuration files (`ai_profiles.json`) with pretty-print spacing for better readability
+- Formatted configuration files (`sprite_profiles.json`) with pretty-print spacing for better readability
 
 ---
 
@@ -150,4 +202,4 @@
 ---
 
 *See also [README.md](./README.md)*
-*Aseprite Extension changelog → [extension-aseprite-generator/CHANGELOG.md](C:\Users\taksi\AppData\Roaming\Aseprite\extensions\extension-aseprite-generator\CHANGELOG.md)*
+*Aseprite Extension changelog → [extension-aseprite-generator/CHANGELOG.md](../extension-aseprite-generator/CHANGELOG.md)*

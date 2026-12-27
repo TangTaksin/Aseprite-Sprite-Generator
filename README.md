@@ -1,147 +1,124 @@
-# Aseprite AI Generator (AAG)
+# Aseprite Sprite Generator
 
-**Aseprite AI Generator (AAG)** is a bridge that connects local Generative AI (Stable Diffusion) directly with the Aseprite pixel art editor. It converts your text prompts into ready-to-use game sprites within seconds, running 100% locally on your machine's GPU.
+Generate pixel art sprites from a text prompt inside [Aseprite](https://www.aseprite.org/). Images are made by Stable Diffusion XL models running on your own PC, so prompts and images are not sent anywhere.
 
-<img src="sample/Aseprite_Panel.png" alt="Aseprite Extension Panel" width="400">
+<img src="sample/panel.png" width="452" alt="The Aseprite Sprite Generator window in Aseprite">
 
----
+This repository is the server. The Aseprite window lives in [extension-aseprite-generator](https://github.com/TangTaksin/extension-aseprite-generator) and is included in every release.
 
-## Key Highlights
+## Requirements
 
-* **Local & Private:** All processing is done locally. No images are sent to the cloud, keeping your project assets private and secure.
-* **Professional Pixel Quantization:** Uses high-quality Color Quantization (Median Cut) and Nearest Neighbor scaling to turn AI images into clean, sharp pixel art with customizable palette color counts.
-* **AI Background Removal:** Powered by **BiRefNet**, a high-end background segmentation model that automatically isolates sprites and outputs transparency-ready PNGs.
-* **LoRA Support:** Integrates LoRA models to direct artistic styles (e.g., 8-bit, 16-bit, Isometric, or specific artist styles) on top of your base models.
-* **Optimized for SDXL & SD 1.5:** Supports high-quality Stable Diffusion XL models as well as lightweight Stable Diffusion 1.5 models for fast iteration.
-* **Next-Gen GPU Acceleration:** Optimized for NVIDIA RTX GPUs (including Blackwell/RTX 50 Series architecture) with custom configurations for bfloat16 precision, cuDNN benchmarks, and VRAM memory offloading.
+- Windows 10 or 11
+- NVIDIA graphics card, GTX 16 / RTX 20 series or newer, with driver 580 or newer. 12 GB of VRAM recommended, 8 GB minimum
+- 32 GB of RAM recommended. Style LoRAs run slower when RAM is short
+- About 15 GB of free disk space, plus any extra models
+- Aseprite 1.3 or newer
+- Internet for the first setup only
 
----
+Tested on an RTX 5070 Ti only: about 6 seconds per image at the default 20 steps, or 9 seconds at 30 steps, using up to 9 GB of VRAM.
 
-## Generation Examples
+Cards with less than 12 GB use a low VRAM mode automatically. It was tested by limiting the same card to 7 GB, not on a real 8 GB card. Images can differ slightly from normal mode.
 
-Here are some examples of what you can generate using AAG, along with the prompts and settings used.
+## Install
 
-| Output Image | Prompt & Settings |
-| :---: | :--- |
-| <img src="sample/example_1.png" width="200" alt="Chibi Boa Profile"> | **Prompt:** `score_9, score_8_up, score_7_up, score_6_up, white background, 1girl, solo, portrait, looking at viewer, BREAK, Boa Hancock, large breasts, cleavage, off-shoulder dress, collarbone, long black hair, blue eyes, smug smile, gold earrings, one piece style` <br> **Negative Prompt:** `score_6, score_5, score_4, score_3, score_2, score_1, realistic, 3d, photorealistic, blurry, lowres, bad anatomy, bad hands, extra fingers, extra arms, extra legs, malformed limbs, deformed face, mutated hands, text, watermark, signature, duplicate, cropped, worst quality` <br> **Model:** [ponyDiffusionV6XL_v6StartWithThisOne.safetensors](https://civitai.com/models/257749/pony-diffusion-v6-xl) <br> **LoRA:** [Pony_shirosu0011.safetensors](https://civitai.com/models/493151/pixel-art-shirosu-artist-style-pony) (Strength: `1.0`) <br> **Settings:** Size: `64x64` \| Steps: `30` \| CFG: `7` \| Colors: `64` |
-| <img src="sample/example_2.png" width="200" alt="Resin Art Example"> | **Prompt:** `score_9, score_8_up, score_7_up, score_6_up, white background, 1girl, solo, portrait, looking at viewer, BREAK, Boa Hancock, large breasts, cleavage, off-shoulder dress, collarbone, long black hair, blue eyes, smug smile, gold earrings, one piece style` <br> **Negative Prompt:** `score_6, score_5, score_4, score_3, score_2, score_1, realistic, 3d, photorealistic, blurry, lowres, bad anatomy, bad hands, extra fingers, extra arms, extra legs, malformed limbs, deformed face, mutated hands, text, watermark, signature, duplicate, cropped, worst quality` <br> **Model:** [hyphoria_v002_2.safetensors](https://civitai.com/models/1595884/hyphoria) <br> **LoRA:** [[Ilu] Pixel_Resin_x16_contrast_ep20.safetensors](https://civitai.com/models/1999880/pixelresin-x16-pixel-art) (Strength: `1.0`) <br> **Settings:** Size: `64x64` \| Steps: `30` \| CFG: `7` \| Colors: `32` |
+1. Download `AsepriteSpriteGenerator-…-windows.zip` from [Releases](https://github.com/TangTaksin/Aseprite-Sprite-Generator/releases) and extract it.
+2. Double-click **Start Server.bat**. The first run downloads Python and the libraries (about 3 GB).
+3. If you have no model yet, choose **1** to download Pony Diffusion V6 XL (6.9 GB). An interrupted download continues the next time you start.
+4. Let it install the extension: click **Install** in Aseprite, then restart Aseprite.
 
----
+Windows may warn about an unknown publisher because the files are not signed.
 
-## Repository Structure
+To update, extract the new zip over the old folder. Your `models` and `loras` folders are kept.
 
-The project features a clean, modular design separating the backend server from the Aseprite frontend extension:
+## Use
 
-### 1. Python Backend Server (Repository Root)
+1. Double-click **Start Server.bat** and keep its window open.
+2. In Aseprite open **File > Scripts > Aseprite Sprite Generator**.
+3. Write a prompt and click **Generate**. Set **Images** to make up to 8 at once.
+
+- **Prompt Helper...** writes a prompt from a short description, with the quality tags your model needs.
+- **Use sprite palette** limits the image to the colors of the open sprite.
+- **Remove stray pixels** removes single pixels that match none of their neighbors. Rare colors such as eyes and jewelry are kept. Off by default.
+- **Check** shows the number of colors, how much is transparent, and whether the subject touches the edge of the image.
+- **Size** works best when it matches the LoRA. In our tests shirosu and Pixel_Resin draw for 64x64, fesba, sakuemonq and ElinSprite for 128x128, and ChibiPixelArt for 48x48.
+- **History...** keeps the last 50 images with their settings and seed.
+
+The defaults (64x64, 32 colors, 20 steps, CFG 7) were chosen by comparing images. 30 steps takes about 45% longer for a small difference, below 16 steps details start to go wrong, and 8 colors loses small details.
+
+After the first time, the **Start Server** button in the Aseprite window can start the server too. The last model is loaded in advance, and graphics memory is freed after 10 minutes without use.
+
+## Models and LoRAs
+
+Put checkpoints (`.safetensors` or `.ckpt`) in `models` and LoRAs (`.safetensors`) in `loras`, then click **Refresh Lists** in Settings.
+
+A LoRA works best with the model type it was made for. Settings shows the type of each file, lists matching LoRAs first and marks the others with `!`. Illustrious and NoobAI LoRAs can be shared. SD 1.5 and SDXL files cannot be mixed.
+
+## Generation examples
+
+Both use [Pony Diffusion V6 XL](https://civitai.com/models/257749/pony-diffusion-v6-xl) with the [shirosu](https://civitai.com/models/493151) LoRA at strength 1.0, 64x64, 64 colors, High (1024x1024), 30 steps, CFG 7 and Faster on.
+
+The same seed and settings gave the same image every time on the test PC. Other graphics cards can differ slightly.
+
+### Full body
+
+<img src="sample/example_1.png" width="256" alt="Full body pixel art of Hatsune Miku">
+
+Seed: `4`
+
+Prompt:
+
 ```text
-├── sd_server.py              # Main entry point (calls src/api_server.py)
-├── startup_script.py         # Handles dependency installs & setup configuration
-├── Start Server.bat          # Batch script to auto-initialize and run the local API server
-├── Pack Extension.bat        # Packages active Lua extension source files from AppData
-├── requirements.txt          # Python dependencies list
-├── PixelAI.aseprite-extension # The packed installer file for Aseprite
-├── src/                      # Backend Source Code
-│   ├── api_server.py         # Flask REST API endpoints and router logic
-│   ├── models_manager.py     # Model loading, CPU memory caching, and GPU memory offload
-│   └── image_processing.py   # Background removal & pixel art quantization
-├── models/                   # Local Stable Diffusion checkpoint directory (.safetensors / .ckpt)
-├── loras/                    # Local LoRA weights folder for custom pixel art styles
-├── docs/                     # Documentation files (Thai language)
-└── sample/                   # Assets for documentation and examples
+shirosu00, chibi, 1girl, solo, Hatsune Miku, long turquoise twintails, turquoise eyes, sleeveless outfit, necktie, cute smile, looking at viewer, full body, simple background, white background, pixel art, 16-bit sprite, sharp pixels, <lora:shirosu00-000011:1>, score_9, score_8_up, score_7_up
 ```
 
-### 2. Aseprite Extension (Lua Source)
+Negative:
+
 ```text
-├── package.json              # Aseprite extension metadata manifest
-├── main.lua                  # Extension menu registration command
-├── local-ui-main.lua         # Main dialog UI layout and canvas cel rendering
-└── libs/                     # Shared Lua helper libraries
-    ├── subdialogs.lua        # Settings panels (Models, Advanced, Profiles)
-    ├── http-client.lua       # Communicates with Flask server
-    ├── api-service.lua       # API request wrapper and payload handler
-    ├── settings-store.lua    # Load and save profile settings presets
-    ├── json.lua              # JSON encoder/decoder
-    └── base64.lua            # Decodes base64 generated images from server
+score_4, score_3, score_2, score_1, realistic, 3d, blurry, lowres, bad anatomy, extra limbs, malformed face, text, watermark, cropped, duplicate
 ```
 
----
+### Half body
 
-## Prerequisites
+<img src="sample/example_2.png" width="256" alt="Half body pixel art of Boa Hancock">
 
-Before setting up the project, please ensure your system meets the following specifications:
-* **OS:** Windows 10 or 11
-* **Python:** 3.10.x - 3.12.x (Recommended)
-* **GPU:** NVIDIA GPU with 8GB+ VRAM (e.g., RTX 30/40/50 Series with CUDA support)
-* **Storage:** 10GB+ of free space
-* **Aseprite:** v1.2.10 or newer
+Seed: `4`
 
----
+Prompt:
 
-## Getting Started
-
-### 1. Initialize Python Backend
-1. Clone this repository to your local drive.
-2. Double-click `Start Server.bat` inside the folder. The script will:
-   * Create a Python virtual environment (`venv/`) if it does not exist.
-   * Auto-install `PyTorch` (CUDA-supported), `diffusers`, `transformers`, `Flask`, and all image-processing dependencies.
-   * Ask you to select your default model (SDXL or SD 1.5) and prompt you to run in Online Mode on the first startup to download the models.
-3. Once downloaded and loaded, you will see a text confirmation: **Server ready!** Keep this window open during your Aseprite sessions.
-
-### 2. Install Aseprite Extension
-
-1. Simply double-click the **`PixelAI.aseprite-extension`** file located in the root of this repository.
-2. Aseprite will launch and prompt you to install the extension automatically. Click **Install**.
-3. Restart Aseprite to complete the setup.
-
-Once installed, you can launch the plugin via **File > Local AI Generator**. Simply enter your prompt and click **Generate** to create pixel art directly on your canvas!
-
----
-
-## Adding Custom Models & LoRAs
-
-You can easily expand AAG by adding custom models (Checkpoints) and style adapters (LoRAs) downloaded from platforms like Hugging Face or [Civitai](https://civitai.com/).
-
-### 1. Adding Custom Checkpoints
-Place your Stable Diffusion base models (e.g., SD 1.5, SDXL, or Pony/Illustrious-based checkpoints) inside the `models/` directory:
 ```text
-models/
+score_9, score_8_up, score_7_up, score_6_up, white background, 1girl, solo, portrait, looking at viewer, BREAK, Boa Hancock, red high collar dress, white cape, long black hair, blue eyes, smug smile, gold earrings, one piece style
 ```
-* **Auto Detection:** The server automatically detects whether a local model is SDXL or SD 1.5 using:
-  1. File size (files > 5.0 GB are treated as SDXL).
-  2. Embedded safetensors metadata (architecture / base model version).
-  3. Filename keywords (`sdxl`, `pony`, `illustrious`, `xl`, `hyphoria`, `noob`, `walnut`, `plantmilk`).
-  *Therefore, renaming your model files is no longer strictly required, but adding keywords like `_xl` is still recommended for organizational clarity.*
-* **Startup Selection:** After placing files in the `models/` folder, run `startup_script.py` (or double-click `Start Server.bat`). The script will automatically detect your local models and display them as options in the CLI menu.
 
-### 2. Adding Custom LoRAs
-Place your style LoRA adapters inside the `loras/` directory:
+Negative:
+
 ```text
-loras/
+score_6, score_5, score_4, score_3, score_2, score_1, realistic, 3d, photorealistic, blurry, lowres, bad anatomy, bad hands, extra fingers, extra arms, extra legs, malformed limbs, deformed face, mutated hands, text, watermark, signature, duplicate, cropped, worst quality
 ```
-* **Auto Detection:** Similar to checkpoints, LoRAs are auto-detected via embedded metadata, file size, or filename keywords (`sdxl`, `pony`, `illustrious`, `shirosu`, `ilu`, `noob`, `xl`).
-* **Aseprite Integration:** Once files are placed, restart the Python server. The backend API will automatically scan this folder and make your custom LoRAs available in the dropdown selection inside the Aseprite Extension interface.
 
----
+For a half body picture, use `portrait` and leave out `chibi` and `shirosu00`, which pull the result toward a full body.
 
-## Advanced Settings Guide
+## Problems
 
-* **Steps:** Controls the number of noise reduction iterations. Standard recommended range: `25 - 35`.
-* **Guidance / CFG Scale:** Determines how strictly the model adheres to your text prompt. Standard value: `5.0 - 8.0` (7.0 default).
-* **Seed:** Image genetic code. Set to `-1` for random generations. Use specific integer seeds to lock in characters/poses while editing prompt details.
-* **Negative Prompt (for SDXL / Pony XL):**
-  > `score_4, score_5, score_6, lowres, (bad anatomy), blurry, 3d, photographic, realistic, gradient`
+| Problem | What to do |
+| --- | --- |
+| "Server is not running" | Run `Start Server.bat` and wait for "Server ready!" |
+| "No model in the models folder" | Add a checkpoint to `models`, then click **Refresh Lists** |
+| Driver warning when starting | Update the [NVIDIA driver](https://www.nvidia.com/drivers) |
+| "This GPU is too old" when starting | The included PyTorch needs a GTX 16 / RTX 20 series card or newer |
+| Out of memory | Set Quality to Fast (512x512) and close other programs that use the graphics card |
+| Installation stopped | Check the internet connection and run `Start Server.bat` again |
 
----
+## Development
 
-## Credits & Acknowledgments
+Needs [uv](https://docs.astral.sh/uv/). Clone this repository and `extension-aseprite-generator` next to each other.
 
-This project is an enhanced and modularized development of the original works by:
-* **Original Creator:** [Red335](https://red335.itch.io/pixelai-local-ai-directly-in-aseprite) (Creator of **PixelAI**).
+```powershell
+uv sync
+$env:PYTHONPATH="."; .venv\Scripts\python.exe -m unittest discover -s tests
+```
 
----
+`.venv\Scripts\python.exe tools\build_release.py --sync` builds the extension and updates the copy installed in Aseprite.
 
 ## License
 
-Distributed under the **MIT License**. See `LICENSE` for more information.
-
-Copyright (c) 2026 **TangTaksin**
+[MIT](LICENSE), copyright TangTaksin. Included third-party work is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Models and LoRAs have their own licenses.

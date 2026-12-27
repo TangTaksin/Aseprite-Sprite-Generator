@@ -2,19 +2,27 @@ import gc
 import logging
 import os
 import random
+import threading
 import warnings
-from typing import Any, Dict, Optional, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+import psutil
 import torch
 from diffusers import (
     AutoencoderKL,
     DPMSolverMultistepScheduler,
+    EulerDiscreteScheduler,
     LCMScheduler,
     StableDiffusionPipeline,
     StableDiffusionXLPipeline,
 )
+from peft.tuners.tuners_utils import BaseTunerLayer
 
-# ปิดคำเตือน PyTorch Dynamo / Triton (cosmetic, ไม่กระทบการทำงาน)
+from src.local_assets import local_first
+from src.model_inspector import DEFAULT_SDXL_MODEL, MODELS_DIR, is_sdxl_model, is_v_prediction_model, lora_path
+from src.prompt_encoder import PromptEncoder
+
 warnings.filterwarnings("ignore", category=UserWarning, module="torch._dynamo")
 warnings.filterwarnings("ignore", message=".*Dynamo detected a call to a functools.lru_cache.*")
 warnings.filterwarnings("ignore", message=".*Cannot find a working triton installation.*")
@@ -22,115 +30,33 @@ warnings.filterwarnings("ignore", message=".*Cannot find a working triton instal
 log = logging.getLogger(__name__)
 
 
-def is_sdxl_model(model_name: Optional[str]) -> bool:
-    """ตรวจสอบว่าโมเดลเป็นประเภท SDXL หรือไม่"""
-    if not model_name:
-        return False
-    name_lower = model_name.lower()
-    # Check specific SDXL/Pony/Illustrious keywords
-    if any(kw in name_lower for kw in ("sdxl", "pony", "illustrious")):
-        return True
-    # Check for "xl" keyword but exclude "excel" to prevent false positives
-    if "xl" in name_lower and "excel" not in name_lower:
-        return True
-    # Check other common keywords for SDXL/Illustrious variants
-    if any(kw in name_lower for kw in ("noob", "hyphoria", "walnut", "plantmilk")):
-        return True
-
-    # ตรวจสอบเพิ่มเติมหากเป็นไฟล์โลคอล (อ่านขนาดไฟล์และ Metadata)
-    local_model_path = os.path.join("models", model_name)
-    if os.path.isfile(local_model_path):
-        # 1. ตรวจสอบจากขนาดไฟล์ (ถ้ามากกว่า 5.0 GB มักจะเป็น SDXL/Pony/Illustrious)
-        try:
-            file_size = os.path.getsize(local_model_path)
-            if file_size > 5.0 * 1024 * 1024 * 1024:
-                log.info("Detected SDXL model via file size (>5GB): %s", model_name)
-                return True
-        except Exception:
-            pass
-
-        # 2. ตรวจสอบจาก Metadata ของ Safetensors
-        if model_name.endswith(".safetensors"):
-            try:
-                from safetensors import safe_open
-                with safe_open(local_model_path, framework="pt", device="cpu") as f:
-                    metadata = f.metadata()
-                    if metadata:
-                        arch = metadata.get("modelspec.architecture", "").lower()
-                        if "xl" in arch or "sdxl" in arch:
-                            log.info("Detected SDXL model via metadata architecture (%s): %s", arch, model_name)
-                            return True
-                        base_ver = metadata.get("ss_base_model_version", "").lower()
-                        if "xl" in base_ver or "sdxl" in base_ver:
-                            log.info("Detected SDXL model via metadata base version (%s): %s", base_ver, model_name)
-                            return True
-            except Exception:
-                pass
-
-    return False
-
-
-
-def is_sdxl_lora(lora_name: Optional[str]) -> bool:
-    """ตรวจสอบว่า LoRA เป็นประเภท SDXL หรือไม่"""
-    if not lora_name:
-        return False
-    name_lower = lora_name.lower()
-    # Check specific SDXL/Pony/Illustrious/Shirosu keywords
-    if any(kw in name_lower for kw in ("sdxl", "pony", "illustrious", "shirosu", "ilu", "noob")):
-        return True
-    # Check for "xl" keyword but exclude "excel"
-    if "xl" in name_lower and "excel" not in name_lower:
-        return True
-
-    # ตรวจสอบเพิ่มเติมหากเป็นไฟล์โลคอล (อ่าน Metadata ของ safetensors)
-    lora_path = lora_name
-    if not os.path.exists(lora_path):
-        lora_path = os.path.join("loras", lora_name)
-
-    if os.path.isfile(lora_path) and lora_path.endswith(".safetensors"):
-        try:
-            from safetensors import safe_open
-            with safe_open(lora_path, framework="pt", device="cpu") as f:
-                metadata = f.metadata()
-                if metadata:
-                    arch = metadata.get("modelspec.architecture", "").lower()
-                    if "xl" in arch or "sdxl" in arch:
-                        log.info("Detected SDXL LoRA via metadata architecture (%s): %s", arch, lora_name)
-                        return True
-                    base_ver = metadata.get("ss_base_model_version", "").lower()
-                    if "xl" in base_ver or "sdxl" in base_ver:
-                        log.info("Detected SDXL LoRA via metadata base version (%s): %s", base_ver, lora_name)
-                        return True
-        except Exception:
-            pass
-
-    return False
-
-
 class ModelManager:
-    """จัดการการโหลดโมเดล Stable Diffusion, LoRA และ VRAM Optimization"""
+    """Manage Stable Diffusion model loading, LoRA handling, and VRAM optimization."""
 
-    # ─── Constants ────────────────────────────────────────────────────────────
-    _MAX_CACHE_SIZE: int = 2
+    _CACHE_FREE_RAM_RATIO: float = 0.25
+    _CACHE_MIN_FREE_BYTES: int = 2 * 1024**3
+    _LORA_ADAPTER: str = "sprite_lora"
+    _LORA_COMPONENTS: Tuple[str, ...] = ("unet", "text_encoder", "text_encoder_2")
+    _FUSE_RAM_RESERVE_BYTES: int = 2 * 1024**3
+    _FAST_CFG_CUTOFF: float = 0.6
+    _LOW_VRAM_BYTES: int = int(11.5 * 1024**3)
+    _TEXT_ENCODERS: Tuple[str, ...] = ("text_encoder", "text_encoder_2")
+    _LCM_KEYWORDS: Tuple[str, ...] = ("lcm",)
+    _TRAILING_EULER_KEYWORDS: Tuple[str, ...] = ("lightning", "turbo", "hyper", "dmd2")
+    _DISTILLED_KEYWORDS: Tuple[str, ...] = _LCM_KEYWORDS + _TRAILING_EULER_KEYWORDS
 
-    def __init__(self, default_model: Optional[str] = None) -> None:
+    def __init__(self) -> None:
         self.pipeline: Optional[Any] = None
         self.model_loaded: bool = False
         self.current_model: Optional[str] = None
         self.current_lora: Optional[str] = None
+        self.current_lora_strength: Optional[float] = None
+        self._original_weights: Dict[Tuple[str, str], torch.Tensor] = {}
+        self._fused_layers: List[Tuple[str, str]] = []
         self.device: str = "cuda" if torch.cuda.is_available() else "cpu"
-        # LRU cache: เก็บ pipeline บน CPU RAM สูงสุด 2 โมเดล
         self.model_cache: Dict[str, Any] = {}
-        self.offline_mode: bool = False
-        self.default_model: Optional[str] = default_model
-
-        # ⚙️ Settings สำหรับ RTX 40/50 Series (Blackwell / Ada Lovelace)
-        self.optimized_settings: Dict[str, Any] = {
-            "use_bf16": torch.cuda.is_bf16_supported() if torch.cuda.is_available() else False,
-            "cudnn_benchmark": True,
-            "float32_matmul_precision": "high",
-        }
+        self.use_bf16: bool = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        self.low_vram: bool = self._has_low_vram()
 
         self.default_settings: Dict[str, Any] = {
             "num_inference_steps": 16,
@@ -146,24 +72,27 @@ class ModelManager:
 
         if torch.cuda.is_available():
             self._apply_global_cuda_optimizations()
+        if self.low_vram:
+            log.info("Low VRAM mode: text encoders stay in RAM and images are decoded in tiles")
 
-    # ─── CUDA / Global Optimizations ─────────────────────────────────────────
+    @classmethod
+    def _has_low_vram(cls) -> bool:
+        return torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory < cls._LOW_VRAM_BYTES
+
+    @property
+    def _compute_dtype(self) -> torch.dtype:
+        """Select an appropriate dtype for the target device (avoiding fp16 on CPU)."""
+        if self.device != "cuda":
+            return torch.float32
+        return torch.bfloat16 if self.use_bf16 else torch.float16
 
     def _apply_global_cuda_optimizations(self) -> None:
-        """ตั้งค่าเพิ่มประสิทธิภาพ CUDA ทั่วไป"""
-        if self.device != "cuda":
-            return
-
+        """Configure general CUDA performance settings."""
         log.info("Applying RTX Global Optimizations...")
 
-        if self.optimized_settings["cudnn_benchmark"]:
-            torch.backends.cudnn.benchmark = True
-            log.info("  [OK] cuDNN Benchmark: Enabled")
-
-        precision = self.optimized_settings["float32_matmul_precision"]
         try:
-            torch.set_float32_matmul_precision(precision)
-            log.info("  [OK] TF32 Precision: %s", precision)
+            torch.set_float32_matmul_precision("high")
+            log.info("  [OK] TF32 Precision: high")
         except Exception:
             log.warning("  [WARNING] Could not set matmul precision")
 
@@ -171,29 +100,116 @@ class ModelManager:
         torch.backends.cudnn.allow_tf32 = True
         log.info("  [OK] TF32 Acceleration: Enabled")
 
+        if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+            torch.backends.cuda.enable_flash_sdp(True)
+        if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
+            torch.backends.cuda.enable_mem_efficient_sdp(True)
+        if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+            torch.backends.cuda.enable_cudnn_sdp(True)
+        if hasattr(torch.backends.cuda, "enable_math_sdp"):
+            torch.backends.cuda.enable_math_sdp(False)
+        if hasattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction"):
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
+        log.info("  [OK] PyTorch SDPA Kernels (Flash / MemEfficient / cuDNN): Fully Accelerated")
+
+    @staticmethod
+    def _apply_channels_last(pipeline: Any) -> None:
+        """Convert UNet and VAE to channels-last (NHWC) memory format for Tensor Cores."""
+        try:
+            if hasattr(pipeline, "unet") and pipeline.unet is not None:
+                pipeline.unet.to(memory_format=torch.channels_last)
+                log.info("  [OK] UNet Memory Format: channels_last (NHWC speedup)")
+            if hasattr(pipeline, "vae") and pipeline.vae is not None:
+                pipeline.vae.to(memory_format=torch.channels_last)
+                log.info("  [OK] VAE Memory Format: channels_last (NHWC speedup)")
+        except Exception as e:
+            log.warning("  Channels_last setup skipped: %s", e)
+
+    def _place_on_gpu(self, pipeline: Any) -> None:
+        """Move the pipeline to the GPU, leaving the text encoders in RAM in low VRAM mode."""
+        if not self.low_vram:
+            pipeline.to(self.device, dtype=self._compute_dtype)
+            return
+        for name, module in pipeline.components.items():
+            if isinstance(module, torch.nn.Module):
+                module.to("cpu" if name in self._TEXT_ENCODERS else self.device, dtype=self._compute_dtype)
+
+    def _move_text_encoders(self, device: str) -> None:
+        for name in self._TEXT_ENCODERS:
+            encoder = getattr(self.pipeline, name, None)
+            if encoder is not None:
+                encoder.to(device)
+        if device == "cpu":
+            torch.cuda.empty_cache()
+
+    def _encode_prompt(self, prompt: str, negative_prompt: str, is_xl: bool) -> Dict[str, Any]:
+        """Encode the prompt, borrowing GPU memory for the text encoders only when needed."""
+        args = (self.pipeline, prompt, negative_prompt, is_xl, self.device)
+        if not self.low_vram or PromptEncoder.is_cached(*args):
+            return PromptEncoder.encode(*args)
+        self._move_text_encoders(self.device)
+        embeds = PromptEncoder.encode(*args)
+        self._move_text_encoders("cpu")
+        if not embeds:
+            raise RuntimeError("Could not encode the prompt")
+        return embeds
+
+    @contextmanager
+    def _text_encoders_detached(self) -> Iterator[None]:
+        """Hide text encoders kept in RAM in low VRAM mode, because diffusers runs on the device of the first component."""
+        pipeline = self.pipeline
+        names = self._TEXT_ENCODERS if self.low_vram else ()
+        encoders = {name: getattr(pipeline, name) for name in names if hasattr(pipeline, name)}
+        try:
+            for name in encoders:
+                setattr(pipeline, name, None)
+            yield
+        finally:
+            for name, encoder in encoders.items():
+                setattr(pipeline, name, encoder)
+
+    def make_room_for_segmentation(self) -> None:
+        """Move the UNet to RAM in low VRAM mode (the next load_model brings it back)."""
+        if self.low_vram and self.pipeline is not None:
+            self.pipeline.unet.to("cpu")
+            torch.cuda.empty_cache()
+
+    def _set_vae_tiling(self, enabled: bool) -> None:
+        """Toggle VAE tiling (enabled only for >1024px images to prevent OOM without small-image overhead)."""
+        if self.pipeline is None:
+            return
+        method = "enable_tiling" if enabled else "disable_tiling"
+        fallback = "enable_vae_tiling" if enabled else "disable_vae_tiling"
+        try:
+            vae = getattr(self.pipeline, "vae", None)
+            if vae is not None and hasattr(vae, method):
+                getattr(vae, method)()
+            elif hasattr(self.pipeline, fallback):
+                getattr(self.pipeline, fallback)()
+        except Exception:
+            pass
+
     def _optimize_pipeline(self, pipeline: Any, model_type: str = "sdxl",
                            model_name: Optional[str] = None) -> Any:
-        """รีดประสิทธิภาพ Pipeline สำหรับ GPU RTX 40/50 Series"""
+        """Optimize the pipeline for RTX 40/50 Series GPUs."""
         if self.device != "cuda":
             return pipeline
 
         log.info("Optimizing %s pipeline...", model_type.upper())
 
-        dtype = torch.bfloat16 if self.optimized_settings["use_bf16"] else torch.float16
-        pipeline = pipeline.to(self.device, dtype=dtype)
+        dtype = self._compute_dtype
+        self._place_on_gpu(pipeline)
         log.info("  [OK] Precision: %s", dtype)
 
-        # ปิด attention slicing (ใช้ full attention แทน — เร็วกว่าถ้ามี VRAM พอ)
         try:
             if hasattr(pipeline, "disable_attention_slicing"):
                 pipeline.disable_attention_slicing()
         except Exception as e:
             log.warning("  Attention slicing disable failed: %s", e)
 
-        # ใช้ Native SDPA (PyTorch built-in) เป็นค่าเริ่มต้น
         log.info("  [OK] Attention: Native SDPA (PyTorch built-in)")
+        self._apply_channels_last(pipeline)
 
-        # VAE slicing ช่วยลด VRAM, VAE tiling เปิดเฉพาะภาพใหญ่ (เพิ่ม overhead สำหรับภาพปกติ)
         try:
             if hasattr(pipeline, "vae") and hasattr(pipeline.vae, "enable_slicing"):
                 pipeline.vae.enable_slicing()
@@ -203,122 +219,203 @@ class ModelManager:
         except Exception as e:
             log.warning("  VAE slicing failed: %s", e)
 
-        # Scheduler
-        if model_type == "sdxl" and hasattr(pipeline, "scheduler"):
-            self._apply_scheduler(pipeline, model_name)
+        if model_type == "sdxl":
+            self._apply_scheduler(pipeline, model_name, fallback_to_default=True)
 
         log.info("  [OK] Pipeline optimization complete!")
         return pipeline
 
-    def _apply_scheduler(self, pipeline: Any, model_name: Optional[str]) -> None:
-        """ตั้งค่า Scheduler ให้เหมาะสมกับโมเดล"""
-        is_lcm = model_name and "lcm" in model_name.lower()
+    def _apply_scheduler(
+        self,
+        pipeline: Any,
+        name: Optional[str],
+        fallback_to_default: bool = True,
+    ) -> None:
+        """Configure a suitable scheduler for the model or LoRA (prioritizing speed and deterministic ODE)."""
+        if not hasattr(pipeline, "scheduler"):
+            return
+
+        name_lower = (name or "").lower()
+        is_lcm = any(kw in name_lower for kw in self._LCM_KEYWORDS)
+        is_trailing_euler = any(kw in name_lower for kw in self._TRAILING_EULER_KEYWORDS)
+
         try:
             if is_lcm:
                 pipeline.scheduler = LCMScheduler.from_config(pipeline.scheduler.config)
-                log.info("  [OK] Scheduler: LCM")
-            else:
+                log.info("  [OK] Scheduler: LCM (Fast Consistent Steps)")
+            elif is_trailing_euler:
+                pipeline.scheduler = EulerDiscreteScheduler.from_config(
+                    pipeline.scheduler.config,
+                    timestep_spacing="trailing",
+                )
+                log.info("  [OK] Scheduler: Euler Discrete (Lightning/Hyper-SD Optimized)")
+            elif fallback_to_default and pipeline.scheduler.config.get("prediction_type") == "v_prediction":
+                pipeline.scheduler = EulerDiscreteScheduler.from_config(
+                    pipeline.scheduler.config,
+                    timestep_spacing="trailing",
+                    rescale_betas_zero_snr=True,
+                )
+                log.info("  [OK] Scheduler: Euler (v-prediction, zero-terminal-SNR)")
+            elif fallback_to_default:
                 pipeline.scheduler = DPMSolverMultistepScheduler.from_config(
                     pipeline.scheduler.config,
-                    algorithm_type="sde-dpmsolver++",
+                    algorithm_type="dpmsolver++",
                     use_karras_sigmas=True,
                 )
-                log.info("  [OK] Scheduler: DPM++ 2M Karras")
+                log.info("  [OK] Scheduler: DPM++ 2M Karras (Fast ODE Deterministic)")
         except Exception as e:
             log.warning("  [WARNING] Scheduler setup failed: %s", e)
 
-    # ─── CPU Cache Helpers ────────────────────────────────────────────────────
-
     def _add_to_cache(self, model_name: str, pipeline: Any) -> None:
-        """เพิ่ม pipeline (ที่ย้ายมา CPU แล้ว) เข้า LRU cache (สูงสุด 2 โมเดล)"""
-        # ถ้ามีอยู่แล้วให้ลบก่อน (เพื่อ refresh ลำดับ LRU)
+        """Add a CPU-offloaded pipeline to the LRU cache and evict older entries if RAM is low."""
         self.model_cache.pop(model_name, None)
 
-        # Evict โมเดลเก่าสุดถ้าเต็ม
-        while len(self.model_cache) >= self._MAX_CACHE_SIZE:
+        self.model_cache[model_name] = pipeline
+        del pipeline
+
+        while self.model_cache:
+            memory = psutil.virtual_memory()
+            keep_free = memory.total * self._CACHE_FREE_RAM_RATIO if len(self.model_cache) > 1 else self._CACHE_MIN_FREE_BYTES
+            if memory.available >= keep_free:
+                break
             evict_key = next(iter(self.model_cache))
-            log.info("  Evicting '%s' from CPU cache (limit: %d)", evict_key, self._MAX_CACHE_SIZE)
+            log.info("  Dropping '%s' from RAM (%.1f GB free)", evict_key, memory.available / 1024**3)
             del self.model_cache[evict_key]
             gc.collect()
 
-        self.model_cache[model_name] = pipeline
-
-    # ─── Pipeline Offload / Cleanup ───────────────────────────────────────────
-
     def _offload_current_pipeline(self) -> None:
-        """ย้าย pipeline ปัจจุบันออกจาก GPU แล้วเก็บใน CPU cache"""
+        """Move the active pipeline off GPU and store it in the CPU cache."""
         if self.pipeline is None:
             return
 
         log.info("  Offloading '%s' to CPU cache...", self.current_model)
         try:
-            self._remove_lora(silent=False)
+            self._adopt_original_weights()
+            self._remove_lora()
             self.pipeline.to("cpu")
             if self.current_model:
-                self._add_to_cache(self.current_model, self.pipeline)
+                pipeline, self.pipeline = self.pipeline, None
+                self._add_to_cache(self.current_model, pipeline)
+                del pipeline
         except Exception as e:
             log.warning("  Offload warning (clearing instead): %s", e)
             if self.current_model:
                 self.model_cache.pop(self.current_model, None)
         finally:
+            self._original_weights.clear()
+            self._fused_layers = []
             self.pipeline = None
             self.model_loaded = False
+            PromptEncoder.clear_cache()
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+                if hasattr(torch.cuda, "ipc_collect"):
+                    torch.cuda.ipc_collect()
                 torch.cuda.synchronize()
                 vram_used = torch.cuda.memory_allocated(0) / 1024**3
                 log.info("  VRAM after offload: %.2f GB used", vram_used)
 
-    # ─── LoRA Helpers ─────────────────────────────────────────────────────────
-
-    def _remove_lora(self, silent: bool = True) -> None:
-        """ถอด LoRA weights ออกจาก pipeline ปัจจุบัน"""
+    def _remove_lora(self) -> None:
+        """Unload LoRA weights from the active pipeline."""
         if not self.current_lora:
             return
-        if self.pipeline is None:
-            self.current_lora = None
-            return
-        if not hasattr(self.pipeline, "unload_lora_weights"):
+        if self.pipeline is None or not hasattr(self.pipeline, "unload_lora_weights"):
             self.current_lora = None
             return
 
-        if not silent:
-            log.info("  Unloading LoRA: %s", self.current_lora)
+        log.info("  Unloading LoRA: %s", self.current_lora)
         try:
             self.pipeline.unload_lora_weights()
         except Exception as e:
             log.warning("  LoRA unload warning: %s", e)
+        try:
+            self._restore_original_weights()
         finally:
             self.current_lora = None
+            self.current_lora_strength = None
+            PromptEncoder.clear_cache()
+            if self.pipeline:
+                self._apply_scheduler(self.pipeline, self.current_model, fallback_to_default=True)
+
+    def _base_weight(self, key: Tuple[str, str]) -> torch.nn.Parameter:
+        """Return the underlying layer weight even when wrapped by PEFT."""
+        component, path = key
+        module = getattr(self.pipeline, component).get_submodule(path)
+        return getattr(module, "base_layer", module).weight
+
+    def _adopt_original_weights(self) -> None:
+        """Reuse the RAM backup as the layer weight directly before offloading to RAM to avoid GPU round-trips."""
+        for key, original in self._original_weights.items():
+            self._base_weight(key).data = original
+        self._original_weights.clear()
+        self._fused_layers = []
+
+    def _restore_original_weights(self) -> None:
+        """Restore original weights bit-for-bit (unfuse_lora subtracts in bf16, causing cumulative drift)."""
+        for key in self._fused_layers:
+            self._base_weight(key).data.copy_(self._original_weights[key])
+        self._fused_layers = []
+        if hasattr(self.pipeline, "_merged_adapters"):
+            self.pipeline._merged_adapters = set()
+
+    def _fuse_current_lora(self) -> None:
+        """Fuse LoRA into model weights to eliminate per-step adapter overhead (~14% faster).
+
+        Falls back to unfused LoRA if free RAM is insufficient to back up original weights.
+        """
+        layers = {
+            (component, path): module.get_base_layer().weight
+            for component in self._LORA_COMPONENTS
+            if isinstance(getattr(self.pipeline, component, None), torch.nn.Module)
+            for path, module in getattr(self.pipeline, component).named_modules()
+            if isinstance(module, BaseTunerLayer)
+        }
+        if not layers:
+            return
+        missing = {key: w for key, w in layers.items() if key not in self._original_weights}
+        needed = sum(w.numel() * w.element_size() for w in missing.values())
+        if missing and psutil.virtual_memory().available < needed + self._FUSE_RAM_RESERVE_BYTES:
+            log.info("  LoRA kept unfused: not enough free RAM (needs %.1f GB)", needed / 1024**3)
+            return
+
+        for key, weight in missing.items():
+            self._original_weights[key] = weight.detach().to("cpu", copy=True)
+        self._fused_layers = list(layers)
+        self.pipeline.fuse_lora(
+            components=[c for c in self._LORA_COMPONENTS if any(c == component for component, _ in layers)]
+        )
+        self.pipeline.unload_lora_weights()
+        log.info("  [OK] LoRA fused (%d layers)", len(layers))
 
     def _apply_lora(self, lora_model: str, lora_strength: float) -> None:
-        """โหลดและ apply LoRA เข้า pipeline ปัจจุบัน
+        """Load and apply a LoRA to the active pipeline.
 
         Raises:
-            Exception: ถ้าโหลด LoRA ไม่สำเร็จ (พร้อม friendly error message)
+            Exception: If loading the LoRA fails (with a friendly error message).
         """
-        # ถอด LoRA เก่าออกก่อน (ถ้ามี)
         if self.current_lora and self.current_lora != lora_model:
-            self._remove_lora(silent=False)
+            self._remove_lora()
 
-        # หา path ของ LoRA
-        lora_path = lora_model
-        if not os.path.exists(lora_path):
-            lora_path = os.path.join("loras", lora_model)
+        local_path = lora_path(lora_model)
 
         log.info("  Loading LoRA: %s (strength: %.2f)", lora_model, lora_strength)
         try:
-            if os.path.exists(lora_path):
-                lora_dir, weight_name = os.path.split(lora_path)
-                self.pipeline.load_lora_weights(lora_dir, weight_name=weight_name)
+            if os.path.isfile(local_path):
+                lora_dir, weight_name = os.path.split(local_path)
+                self.pipeline.load_lora_weights(
+                    lora_dir, weight_name=weight_name, adapter_name=self._LORA_ADAPTER
+                )
             else:
-                # fallback: โหลดจาก HuggingFace Hub (ถ้าไม่ได้ offline mode)
-                self.pipeline.load_lora_weights(lora_model)
+                self.pipeline.load_lora_weights(
+                    lora_model, local_files_only=True, adapter_name=self._LORA_ADAPTER
+                )
             self.current_lora = lora_model
+            self.current_lora_strength = None
             log.info("  [OK] LoRA loaded: %s", lora_model)
+
+            self._apply_scheduler(self.pipeline, lora_model, fallback_to_default=False)
         except Exception as e:
-            # cleanup ถ้า partial load
             try:
                 if hasattr(self.pipeline, "unload_lora_weights"):
                     self.pipeline.unload_lora_weights()
@@ -328,51 +425,52 @@ class ModelManager:
 
             err_msg = str(e)
             if "size mismatch" in err_msg.lower():
-                raise Exception("Model และ LoRA ไม่รองรับกัน! กรุณาเลือก version ให้ตรงกัน (SD 1.5 / SDXL)") from e
-            raise Exception(f"โหลด LoRA ไม่สำเร็จ: {err_msg}") from e
-
-    # ─── Model Loading ────────────────────────────────────────────────────────
+                raise Exception("Model and LoRA are incompatible! Please choose matching versions (SD 1.5 / SDXL).") from e
+            raise Exception(f"Failed to load LoRA: {err_msg}") from e
 
     def _load_pipeline_from_disk(self, model_name: str, is_sdxl: bool,
-                                  precision: torch.dtype, local_only: bool) -> Any:
-        """โหลด pipeline จาก local file หรือ HuggingFace Hub
+                                  precision: torch.dtype) -> Any:
+        """Load a pipeline from a local file or Hugging Face Hub.
 
         Returns:
-            pipeline ที่โหลดสำเร็จ (ยังไม่ได้ move ไป GPU)
-
-        Raises:
-            Exception: ถ้าโหลดไม่สำเร็จ
+            The loaded pipeline (not yet moved to GPU).
         """
-        local_model_path = os.path.join("models", model_name)
+        local_model_path = os.path.join(MODELS_DIR, model_name)
         is_local_file = os.path.isfile(local_model_path)
         log.info("  Source: %s", local_model_path if is_local_file else f"Hub ({model_name})")
 
         if is_sdxl:
-            vae = self._load_sdxl_vae(precision, local_only)
-            kwargs: Dict[str, Any] = {"torch_dtype": precision, "use_safetensors": True}
+            vae = self._load_sdxl_vae(precision)
+            kwargs: Dict[str, Any] = {
+                "torch_dtype": precision,
+                "use_safetensors": True,
+            }
             if vae is not None:
                 kwargs["vae"] = vae
             if is_local_file:
-                kwargs["config"] = "stabilityai/stable-diffusion-xl-base-1.0"
-                kwargs["local_files_only"] = local_only
-                return StableDiffusionXLPipeline.from_single_file(local_model_path, **kwargs)
-            kwargs["local_files_only"] = local_only
-            return StableDiffusionXLPipeline.from_pretrained(model_name, **kwargs)
+                kwargs["config"] = DEFAULT_SDXL_MODEL
+                pipeline = local_first(
+                    StableDiffusionXLPipeline.from_single_file, local_model_path, **kwargs
+                )
+                if is_v_prediction_model(model_name):
+                    pipeline.scheduler.register_to_config(prediction_type="v_prediction")
+                return pipeline
+            return StableDiffusionXLPipeline.from_pretrained(model_name, local_files_only=True, **kwargs)
 
         if is_local_file:
-            return StableDiffusionPipeline.from_single_file(
-                local_model_path, torch_dtype=precision, load_safety_checker=False, local_files_only=local_only)
+            return local_first(
+                StableDiffusionPipeline.from_single_file,
+                local_model_path, torch_dtype=precision, load_safety_checker=False,
+            )
         return StableDiffusionPipeline.from_pretrained(
-            model_name, torch_dtype=precision, use_safetensors=True, local_files_only=local_only)
+            model_name, torch_dtype=precision, use_safetensors=True, local_files_only=True
+        )
 
-    def _load_sdxl_vae(self, precision: torch.dtype,
-                        local_only: bool) -> Optional[Any]:
-        """โหลด VAE สำหรับ SDXL (fp16-fix) — คืน None ถ้าโหลดไม่ได้"""
+    def _load_sdxl_vae(self, precision: torch.dtype) -> Optional[Any]:
+        """Load the SDXL fp16-fix VAE, returning None if unavailable."""
         try:
-            vae = AutoencoderKL.from_pretrained(
-                "madebyollin/sdxl-vae-fp16-fix",
-                torch_dtype=precision,
-                local_files_only=local_only,
+            vae = local_first(
+                AutoencoderKL.from_pretrained, "madebyollin/sdxl-vae-fp16-fix", torch_dtype=precision
             )
             log.info("  [OK] Loaded SDXL VAE (fp16-fix)")
             return vae
@@ -382,7 +480,7 @@ class ModelManager:
 
     def _warmup_pipeline(self) -> None:
         """Run warmup inference to pre-load CUDA kernels"""
-        if self.device != "cuda" or self.pipeline is None:
+        if self.device != "cuda" or self.pipeline is None or self.low_vram:
             return
         log.info("Running warmup inference...")
         try:
@@ -398,51 +496,42 @@ class ModelManager:
             log.warning("Warmup skipped: %s", e)
 
     def load_model(self, model_name: str) -> bool:
-        """โหลดโมเดลหลักพร้อม CPU LRU cache สำหรับการสลับโมเดลอย่างรวดเร็ว
+        """Load a checkpoint with CPU LRU caching for fast model switching.
 
         Returns:
-            True ถ้าโหลดสำเร็จ, False ถ้าล้มเหลว
+            True if loaded successfully, False otherwise.
         """
         try:
-            # 1. โมเดลนี้อยู่บน GPU แล้ว — ไม่ต้องทำอะไร
             if self.model_loaded and self.current_model == model_name and self.pipeline is not None:
                 log.info("'%s' already on GPU. Skipping.", model_name)
+                if self.low_vram:
+                    self._place_on_gpu(self.pipeline)
                 return True
 
-            # 2. มีโมเดลอื่นอยู่ — offload ก่อน
+            cached = self.model_cache.pop(model_name, None)
             if self.pipeline is not None:
                 log.info("Model switch: '%s' → '%s'", self.current_model, model_name)
                 self._offload_current_pipeline()
 
-            # 3. ดึงจาก CPU cache (ถ้ามี)
-            if model_name in self.model_cache:
+            if cached is not None:
                 log.info("Restoring '%s' from CPU cache → GPU...", model_name)
-                self.pipeline = self.model_cache.pop(model_name)
-                dtype = torch.bfloat16 if self.optimized_settings["use_bf16"] else torch.float16
-                self.pipeline.to(self.device, dtype=dtype)
+                self.pipeline = cached
+                if self.device == "cuda":
+                    self._place_on_gpu(self.pipeline)
+                    self._apply_channels_last(self.pipeline)
                 self.current_model = model_name
                 self.model_loaded = True
                 log.info("[OK] Model restored to GPU from cache!")
                 return True
 
-            # 4. โหลดจาก disk / Hub
             log.info("Loading model: %s", model_name)
             is_sdxl = is_sdxl_model(model_name)
-            local_only = self.offline_mode
-            precision = (
-                torch.bfloat16
-                if (self.device == "cuda" and torch.cuda.is_bf16_supported())
-                else torch.float16
-            )
+            self.pipeline = self._load_pipeline_from_disk(model_name, is_sdxl, self._compute_dtype)
 
-            self.pipeline = self._load_pipeline_from_disk(model_name, is_sdxl, precision, local_only)
-
-            # 5. Optimize + warmup
             model_type = "sdxl" if is_sdxl else "sd15"
             self.pipeline = self._optimize_pipeline(self.pipeline, model_type, model_name)
             self._warmup_pipeline()
 
-            # 6. อัปเดต state (cache เฉพาะตอน offload ครั้งถัดไป ไม่ใช่ตอนนี้)
             self.current_model = model_name
             self.model_loaded = True
             log.info("[OK] Model '%s' ready on GPU!", model_name)
@@ -455,233 +544,62 @@ class ModelManager:
             self.current_model = None
             return False
 
-    def _encode_prompt(self, prompt: str, negative_prompt: str, is_xl: bool) -> Dict[str, Any]:
-        """เข้ารหัส prompt และ negative prompt รองรับความยาวไม่จำกัด (เกิน 77 tokens) โดยใช้เทคนิค Chunking"""
-        device = self.device
-        
+    def preload(self, model_name: str, lora_model: Optional[str], lora_strength: float) -> None:
+        """Preload a model and optional LoRA so the first generation does not wait."""
+        if self.load_model(model_name) and lora_model:
+            self._sync_lora(lora_model, lora_strength)
+
+    def release_gpu(self) -> None:
+        """Release VRAM by offloading the model to RAM (the next load_model restores it automatically)."""
+        self._offload_current_pipeline()
+
+    def _sync_lora(self, lora_model: Optional[str], lora_strength: float) -> None:
+        """Ensure the active pipeline's LoRA matches the requested LoRA and strength."""
+        if not lora_model or lora_model.strip().lower() == "none":
+            self._remove_lora()
+            self._original_weights.clear()
+            return
+        if self.current_lora == lora_model and self.current_lora_strength == lora_strength:
+            log.info("  Reusing loaded LoRA: %s", lora_model)
+            return
+
+        if self._fused_layers:
+            self._remove_lora()
+        if self.current_lora != lora_model:
+            self._apply_lora(lora_model, lora_strength)
+        PromptEncoder.clear_cache()
+        self.pipeline.set_adapters(self._LORA_ADAPTER, float(lora_strength))
         try:
-            if is_xl:
-                # ─── SDXL Encoding ───────────────────────────────────────────────
-                tokenizer_1 = self.pipeline.tokenizer
-                tokenizer_2 = self.pipeline.tokenizer_2
-                text_encoder_1 = self.pipeline.text_encoder
-                text_encoder_2 = self.pipeline.text_encoder_2
-                
-                p_ids_1 = tokenizer_1(prompt, truncation=False, return_tensors="pt").input_ids[0]
-                p_ids_2 = tokenizer_2(prompt, truncation=False, return_tensors="pt").input_ids[0]
-                n_ids_1 = tokenizer_1(negative_prompt, truncation=False, return_tensors="pt").input_ids[0]
-                n_ids_2 = tokenizer_2(negative_prompt, truncation=False, return_tensors="pt").input_ids[0]
-                
-                # หาก prompt ทั้งหมดมีความยาวไม่เกิน 77 tokens ให้ส่งคืนค่าว่างเพื่อไปใช้ raw prompt แบบเดิม (รักษาผลลัพธ์ดั้งเดิม)
-                if max(len(p_ids_1), len(p_ids_2), len(n_ids_1), len(n_ids_2)) <= 77:
-                    return {}
-                
-                bos_1, eos_1 = tokenizer_1.bos_token_id, tokenizer_1.eos_token_id
-                bos_2, eos_2 = tokenizer_2.bos_token_id, tokenizer_2.eos_token_id
-                
-                p_clean_1 = [t for t in p_ids_1.tolist() if t not in (bos_1, eos_1)]
-                p_clean_2 = [t for t in p_ids_2.tolist() if t not in (bos_2, eos_2)]
-                n_clean_1 = [t for t in n_ids_1.tolist() if t not in (bos_1, eos_1)]
-                n_clean_2 = [t for t in n_ids_2.tolist() if t not in (bos_2, eos_2)]
-                
-                chunk_size = 75
-                p_chunks_1 = [p_clean_1[i:i + chunk_size] for i in range(0, len(p_clean_1), chunk_size)]
-                p_chunks_2 = [p_clean_2[i:i + chunk_size] for i in range(0, len(p_clean_2), chunk_size)]
-                n_chunks_1 = [n_clean_1[i:i + chunk_size] for i in range(0, len(n_clean_1), chunk_size)]
-                n_chunks_2 = [n_clean_2[i:i + chunk_size] for i in range(0, len(n_clean_2), chunk_size)]
-                
-                if not p_chunks_1: p_chunks_1 = [[]]
-                if not p_chunks_2: p_chunks_2 = [[]]
-                if not n_chunks_1: n_chunks_1 = [[]]
-                if not n_chunks_2: n_chunks_2 = [[]]
-                
-                max_p = max(len(p_chunks_1), len(p_chunks_2))
-                while len(p_chunks_1) < max_p: p_chunks_1.append([])
-                while len(p_chunks_2) < max_p: p_chunks_2.append([])
-                
-                max_n = max(len(n_chunks_1), len(n_chunks_2))
-                while len(n_chunks_1) < max_n: n_chunks_1.append([])
-                while len(n_chunks_2) < max_n: n_chunks_2.append([])
-                
-                max_chunks = max(max_p, max_n)
-                
-                for lst in (p_chunks_1, p_chunks_2, n_chunks_1, n_chunks_2):
-                    while len(lst) < max_chunks:
-                        lst.append([])
-                
-                p_embeds_list = []
-                n_embeds_list = []
-                pooled_p_embed = None
-                pooled_n_embed = None
-                
-                for idx in range(max_chunks):
-                    pc1 = [bos_1] + p_chunks_1[idx] + [eos_1]
-                    pc2 = [bos_2] + p_chunks_2[idx] + [eos_2]
-                    pc1 = pc1 + [tokenizer_1.pad_token_id] * (77 - len(pc1))
-                    pc2 = pc2 + [tokenizer_2.pad_token_id] * (77 - len(pc2))
-                    
-                    nc1 = [bos_1] + n_chunks_1[idx] + [eos_1]
-                    nc2 = [bos_2] + n_chunks_2[idx] + [eos_2]
-                    nc1 = nc1 + [tokenizer_1.pad_token_id] * (77 - len(nc1))
-                    nc2 = nc2 + [tokenizer_2.pad_token_id] * (77 - len(nc2))
-                    
-                    t1 = torch.tensor([pc1], dtype=torch.long, device=device)
-                    t2 = torch.tensor([pc2], dtype=torch.long, device=device)
-                    nt1 = torch.tensor([nc1], dtype=torch.long, device=device)
-                    nt2 = torch.tensor([nc2], dtype=torch.long, device=device)
-                    
-                    with torch.inference_mode():
-                        # text_encoder_1 (CLIP ViT-L)
-                        enc_1_out = text_encoder_1(t1, output_hidden_states=True)
-                        p_emb1 = enc_1_out.hidden_states[-2]
-                        
-                        n_enc_1_out = text_encoder_1(nt1, output_hidden_states=True)
-                        n_emb1 = n_enc_1_out.hidden_states[-2]
-                        
-                        # text_encoder_2 (CLIP ViT-G)
-                        enc_2_out = text_encoder_2(t2, output_hidden_states=True)
-                        p_emb2 = enc_2_out.hidden_states[-2]
-                        p_pool = enc_2_out.text_embeds
-                        
-                        n_enc_2_out = text_encoder_2(nt2, output_hidden_states=True)
-                        n_emb2 = n_enc_2_out.hidden_states[-2]
-                        n_pool = n_enc_2_out.text_embeds
-                    
-                    p_emb = torch.cat([p_emb1, p_emb2], dim=-1)
-                    n_emb = torch.cat([n_emb1, n_emb2], dim=-1)
-                    
-                    p_embeds_list.append(p_emb)
-                    n_embeds_list.append(n_emb)
-                    
-                    if idx == 0:
-                        pooled_p_embed = p_pool
-                        pooled_n_embed = n_pool
-                        
-                prompt_embeds = torch.cat(p_embeds_list, dim=1)
-                negative_prompt_embeds = torch.cat(n_embeds_list, dim=1)
-                
-                return {
-                    "prompt_embeds": prompt_embeds,
-                    "negative_prompt_embeds": negative_prompt_embeds,
-                    "pooled_prompt_embeds": pooled_p_embed,
-                    "negative_pooled_prompt_embeds": pooled_n_embed,
-                }
-                
-            else:
-                # ─── SD 1.5 Encoding ─────────────────────────────────────────────
-                tokenizer = self.pipeline.tokenizer
-                text_encoder = self.pipeline.text_encoder
-                
-                p_ids = tokenizer(prompt, truncation=False, return_tensors="pt").input_ids[0]
-                n_ids = tokenizer(negative_prompt, truncation=False, return_tensors="pt").input_ids[0]
-                
-                # หาก prompt ทั้งหมดมีความยาวไม่เกิน 77 tokens ให้ส่งคืนค่าว่างเพื่อไปใช้ raw prompt แบบเดิม (รักษาผลลัพธ์ดั้งเดิม)
-                if max(len(p_ids), len(n_ids)) <= 77:
-                    return {}
-                
-                bos, eos = tokenizer.bos_token_id, tokenizer.eos_token_id
-                
-                p_clean = [t for t in p_ids.tolist() if t not in (bos, eos)]
-                n_clean = [t for t in n_ids.tolist() if t not in (bos, eos)]
-                
-                chunk_size = 75
-                p_chunks = [p_clean[i:i + chunk_size] for i in range(0, len(p_clean), chunk_size)]
-                n_chunks = [n_clean[i:i + chunk_size] for i in range(0, len(n_clean), chunk_size)]
-                
-                if not p_chunks: p_chunks = [[]]
-                if not n_chunks: n_chunks = [[]]
-                
-                max_chunks = max(len(p_chunks), len(n_chunks))
-                while len(p_chunks) < max_chunks: p_chunks.append([])
-                while len(n_chunks) < max_chunks: n_chunks.append([])
-                
-                p_embeds_list = []
-                n_embeds_list = []
-                
-                for idx in range(max_chunks):
-                    pc = [bos] + p_chunks[idx] + [eos]
-                    nc = [bos] + n_chunks[idx] + [eos]
-                    pc = pc + [tokenizer.pad_token_id] * (77 - len(pc))
-                    nc = nc + [tokenizer.pad_token_id] * (77 - len(nc))
-                    
-                    t = torch.tensor([pc], dtype=torch.long, device=device)
-                    nt = torch.tensor([nc], dtype=torch.long, device=device)
-                    
-                    with torch.inference_mode():
-                        p_emb = text_encoder(t)[0]
-                        n_emb = text_encoder(nt)[0]
-                        
-                    p_embeds_list.append(p_emb)
-                    n_embeds_list.append(n_emb)
-                    
-                prompt_embeds = torch.cat(p_embeds_list, dim=1)
-                negative_prompt_embeds = torch.cat(n_embeds_list, dim=1)
-                
-                return {
-                    "prompt_embeds": prompt_embeds,
-                    "negative_prompt_embeds": negative_prompt_embeds,
-                }
-                
+            self._fuse_current_lora()
         except Exception as e:
-            log.error("Failed to encode long prompt using chunking, falling back to standard: %s", e, exc_info=True)
-            return {
-                "prompt": prompt,
-                "negative_prompt": negative_prompt
-            }
+            log.warning("  LoRA fuse failed, using unfused LoRA: %s", e, exc_info=True)
+            self._remove_lora()
+            self._apply_lora(lora_model, lora_strength)
+            self.pipeline.set_adapters(self._LORA_ADAPTER, float(lora_strength))
+        self.current_lora_strength = lora_strength
 
-    # ─── Image Generation ─────────────────────────────────────────────────────
+    def _auto_tune_distilled(self, gen_params: Dict[str, Any], lora_model: Optional[str]) -> bool:
+        """Automatically adjust steps and CFG when a distilled model/LoRA is detected (returns True if applied)."""
+        lora_lower = (lora_model or "").lower()
+        curr_model_lower = (self.current_model or "").lower()
+        is_distilled = any(kw in lora_lower for kw in self._DISTILLED_KEYWORDS) or any(
+            kw in curr_model_lower for kw in self._DISTILLED_KEYWORDS
+        )
+        if not is_distilled:
+            return False
 
-    def generate_image(
-        self,
-        prompt: str,
-        lora_model: Optional[str] = None,
-        lora_strength: float = 1.0,
-        **kwargs: Any,
-    ) -> Tuple[Any, int]:
-        """สร้างรูปภาพด้วย Stable Diffusion พร้อมประยุกต์ใช้ LoRA
+        current_steps = int(gen_params.get("num_inference_steps", 16))
+        current_cfg = float(gen_params.get("guidance_scale", 7.5))
+        if current_steps >= 16:
+            log.info("  [Auto-Tune] Distilled model/LoRA detected: adjusting steps %d -> 8", current_steps)
+            gen_params["num_inference_steps"] = 8
+        if current_cfg >= 4.0:
+            log.info("  [Auto-Tune] Distilled model/LoRA detected: adjusting CFG %.1f -> 1.5 (2x it/s boost)", current_cfg)
+            gen_params["guidance_scale"] = 1.5
+        return True
 
-        Returns:
-            Tuple (PIL.Image, seed ที่ใช้)
-
-        Raises:
-            Exception: ถ้าโมเดลยังไม่ถูกโหลด หรือเกิดข้อผิดพลาดระหว่าง generate
-        """
-        if not self.model_loaded or self.pipeline is None:
-            raise RuntimeError("ยังไม่ได้โหลดโมเดลหลัก กรุณาโหลดโมเดลก่อนสร้างภาพ")
-
-        lora_active = bool(lora_model and lora_model.strip().lower() not in ("none", ""))
-
-        log.info("Generating: '%s...'", prompt[:50])
-        pipeline_kwargs: Dict[str, Any] = {}
-
-        # ─── LoRA Management ───────────────────────────────────────────────
-        if lora_active and lora_model:
-            if self.current_lora != lora_model:
-                # โหลด LoRA ใหม่ (จะถอดตัวเก่าออกโดยอัตโนมัติใน _apply_lora)
-                self._apply_lora(lora_model, lora_strength)
-            else:
-                log.info("  Reusing loaded LoRA: %s", lora_model)
-            pipeline_kwargs["cross_attention_kwargs"] = {"scale": float(lora_strength)}
-        elif self.current_lora:
-            # ไม่ต้องการ LoRA แล้ว — ถอดออก
-            self._remove_lora(silent=False)
-
-        # ─── Build Generation Parameters ──────────────────────────────────
-        gen_params = self.default_settings.copy()
-        gen_params.update(kwargs)
-
-        # ขนาด default ตามประเภทโมเดล
-        is_xl = is_sdxl_model(self.current_model)
-        default_size = 1024 if is_xl else 512
-        gen_params.setdefault("width", default_size)
-        gen_params.setdefault("height", default_size)
-
-        # เติม pixel art suffix ถ้ายังไม่มี
-        if "pixel art" not in prompt.lower():
-            prompt += gen_params["pixel_art_prompt_suffix"]
-
-        # ─── Seed ─────────────────────────────────────────────────────────
-        raw_seed = gen_params.get("seed", -1)
+    def _prepare_seed(self, raw_seed: Any) -> Tuple[torch.Generator, int]:
+        """Create a torch.Generator and return (generator, used_seed)."""
         generator = torch.Generator(device=self.device)
         try:
             seed_int = int(raw_seed) if raw_seed is not None else -1
@@ -690,53 +608,91 @@ class ModelManager:
 
         if seed_int != -1:
             used_seed = seed_int
-            generator.manual_seed(used_seed)
             log.info("  Seed: %d (fixed)", used_seed)
         else:
             used_seed = random.randint(0, 2**32 - 1)
-            generator.manual_seed(used_seed)
             log.info("  Seed: %d (random)", used_seed)
 
-        # เปิด VAE tiling เฉพาะภาพใหญ่ (>1024px) เพื่อป้องกัน OOM โดยไม่เพิ่ม overhead ภาพเล็ก
+        generator.manual_seed(used_seed)
+        return generator, used_seed
+
+    @staticmethod
+    def _build_step_callback(
+        cancel_event: Optional[threading.Event], cfg_cutoff_step: Optional[int]
+    ) -> Callable[..., Any]:
+        """Per-step callback: check for cancellation and disable CFG in late steps (halving UNet work)."""
+        def on_step_end(pipe: Any, step_index: int, timestep: Any, callback_kwargs: Any) -> Any:
+            if cancel_event is not None and cancel_event.is_set():
+                log.info("Generation cancelled by user at step %d", step_index)
+                if hasattr(pipe, "_interrupt"):
+                    pipe._interrupt = True
+                raise InterruptedError("Generation cancelled by user")
+            if cfg_cutoff_step is not None and step_index + 1 == cfg_cutoff_step:
+                pipe._guidance_scale = 1.0
+                return {name: tensor.chunk(2)[1] for name, tensor in callback_kwargs.items()}
+            return callback_kwargs
+
+        return on_step_end
+
+    def generate_image(
+        self,
+        prompt: str,
+        lora_model: Optional[str] = None,
+        lora_strength: float = 1.0,
+        cancel_event: Optional[threading.Event] = None,
+        **kwargs: Any,
+    ) -> Tuple[Any, int]:
+        """Generate an image with Stable Diffusion and optional LoRA.
+
+        Returns:
+            Tuple of (PIL.Image, used_seed).
+
+        Raises:
+            Exception: If no model is loaded or an error occurs during generation.
+        """
+        if not self.model_loaded or self.pipeline is None:
+            raise RuntimeError("No model loaded. Please load a model before generating.")
+
+        log.info("Generating: '%s...'", prompt[:50])
+        self._sync_lora(lora_model, lora_strength)
+
+        gen_params = self.default_settings.copy()
+        gen_params.update(kwargs)
+        is_distilled = self._auto_tune_distilled(gen_params, lora_model)
+
+        is_xl = is_sdxl_model(self.current_model)
         gen_width = int(gen_params["width"])
         gen_height = int(gen_params["height"])
-        use_tiling = gen_width > 1024 or gen_height > 1024
-        try:
-            if use_tiling:
-                if hasattr(self.pipeline, "vae") and hasattr(self.pipeline.vae, "enable_tiling"):
-                    self.pipeline.vae.enable_tiling()
-                else:
-                    self.pipeline.enable_vae_tiling()
-            else:
-                if hasattr(self.pipeline, "vae") and hasattr(self.pipeline.vae, "disable_tiling"):
-                    self.pipeline.vae.disable_tiling()
-                else:
-                    self.pipeline.disable_vae_tiling()
-        except Exception:
-            pass
 
-        # ─── Encode Prompt (Support > 77 tokens via chunking) ──────────────
+        if "pixel art" not in prompt.lower():
+            prompt += gen_params["pixel_art_prompt_suffix"]
+
+        generator, used_seed = self._prepare_seed(gen_params.get("seed", -1))
+        self._set_vae_tiling(self.low_vram or gen_width > 1024 or gen_height > 1024)
+
         neg_prompt = gen_params.get("negative_prompt", "")
         embed_kwargs = self._encode_prompt(prompt, neg_prompt, is_xl)
 
-        pipeline_kwargs.update({
+        pipeline_kwargs: Dict[str, Any] = {
             "width": gen_width,
             "height": gen_height,
             "num_inference_steps": int(gen_params["num_inference_steps"]),
             "guidance_scale": float(gen_params["guidance_scale"]),
             "generator": generator,
-        })
-        
-        if "prompt_embeds" in embed_kwargs:
-            pipeline_kwargs.update(embed_kwargs)
-        else:
-            pipeline_kwargs.update({
-                "prompt": prompt,
-                "negative_prompt": neg_prompt,
-            })
+            **(embed_kwargs or {"prompt": prompt, "negative_prompt": neg_prompt}),
+        }
 
-        # ─── Inference ────────────────────────────────────────────────────
-        with torch.inference_mode():
+        steps = pipeline_kwargs["num_inference_steps"]
+        cfg_cutoff_step: Optional[int] = None
+        if gen_params.get("fast_cfg") and not is_distilled and pipeline_kwargs["guidance_scale"] > 1.0:
+            cfg_cutoff_step = max(1, round(steps * self._FAST_CFG_CUTOFF))
+            pipeline_kwargs["callback_on_step_end_tensor_inputs"] = (
+                ["prompt_embeds", "add_text_embeds", "add_time_ids"] if is_xl else ["prompt_embeds"]
+            )
+        if cancel_event is not None or cfg_cutoff_step is not None:
+            pipeline_kwargs["callback_on_step_end"] = self._build_step_callback(cancel_event, cfg_cutoff_step)
+
+        with torch.inference_mode(), self._text_encoders_detached():
             result = self.pipeline(**pipeline_kwargs)
 
         log.info("[OK] Image generation complete")
