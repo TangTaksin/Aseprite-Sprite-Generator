@@ -1,70 +1,112 @@
 # Aseprite Sprite Generator
 
-Bridge that connects local Stable Diffusion models (SDXL / Pony / Illustrious / SD 1.5) with the Aseprite pixel art editor. Turns text prompts into pixel art sprites, running 100% locally on your GPU.
+Generate pixel art sprites from a text prompt inside [Aseprite](https://www.aseprite.org/). Images are made by Stable Diffusion XL models running on your own PC, so prompts and images are not sent anywhere.
 
-<img src="sample/Aseprite_Panel.png" alt="Aseprite Extension Panel" width="400">
+<img src="sample/panel.png" width="452" alt="The Aseprite Sprite Generator window in Aseprite">
 
-## Features
-
-* **Local & private:** no images leave your machine.
-* **Pixel quantization & snapping:** Median Cut color quantization plus pixel grid snapping for clean, sharp pixel art.
-* **Background removal:** BiRefNet outputs transparent PNGs.
-* **LoRA support:** apply style LoRAs on top of base models.
-
-## Examples
-
-| Output | Settings |
-| :---: | :--- |
-| <img src="sample/example_1.png" width="200" alt="Example 1"> | **Model:** [ponyDiffusionV6XL](https://civitai.com/models/257749/pony-diffusion-v6-xl) <br> **LoRA:** [Pony_shirosu0011](https://civitai.com/models/493151/pixel-art-shirosu-artist-style-pony) (1.0) <br> `64x64` \| Steps `30` \| CFG `7` \| Colors `64` |
-| <img src="sample/example_2.png" width="200" alt="Example 2"> | **Model:** [hyphoria_v002_2](https://civitai.com/models/1595884/hyphoria) <br> **LoRA:** [[Ilu] Pixel_Resin_x16_contrast_ep20](https://civitai.com/models/1999880/pixelresin-x16-pixel-art) (1.0) <br> `64x64` \| Steps `30` \| CFG `7` \| Colors `32` |
+This repository is the server. The Aseprite window lives in [extension-aseprite-generator](https://github.com/TangTaksin/extension-aseprite-generator) and is included in every release.
 
 ## Requirements
 
-* Windows 10/11
-* NVIDIA GPU with 8GB+ VRAM and a driver that supports CUDA 13.0 (PyTorch `cu130` build)
-* 10GB+ free disk space
-* Aseprite v1.2.10+
-* [uv](https://docs.astral.sh/uv/) (recommended; falls back to system Python 3.10+ if missing)
+- Windows 10 or 11
+- NVIDIA graphics card with 8 GB of VRAM or more, driver 580 or newer
+- 32 GB of RAM recommended. Style LoRAs run slower when RAM is short
+- About 15 GB of free disk space, plus any extra models
+- Aseprite 1.3 or newer
+- Internet for the first setup only
 
-## Getting Started
+Tested on an RTX 5070 Ti only: about 9 seconds per image at 30 steps, using up to 9 GB of VRAM.
 
-### 1. Start the backend
-1. Clone this repository.
-2. Double-click `Start Server.bat`. It creates `.venv/` (Python 3.12 via `uv`), then runs `startup_script.py`, which asks you to pick a default model (SDXL or SD 1.5) and Online/Offline mode.
-3. On the first run choose **Online**: dependencies (PyTorch CUDA 13.0 build, diffusers, transformers, ...) are installed and models are downloaded only in Online mode. Later runs can use Offline for faster startup.
-4. Wait for **Server ready!** and keep the window open while using Aseprite.
+## Install
 
-### 2. Install the extension
-1. Double-click `AsepriteSpriteGenerator.aseprite-extension` and click **Install** in Aseprite.
-2. Restart Aseprite, then open **File > Aseprite Sprite Generator**.
+1. Download `AsepriteSpriteGenerator-…-windows.zip` from [Releases](https://github.com/TangTaksin/Aseprite-Sprite-Generator/releases) and extract it.
+2. Double-click **Start Server.bat**. The first run downloads Python and the libraries (about 3 GB).
+3. If you have no model yet, choose **1** to download Pony Diffusion V6 XL (6.9 GB). An interrupted download continues the next time you start.
+4. Let it install the extension: click **Install** in Aseprite, then restart Aseprite.
 
-## Models & LoRAs
+Windows may warn about an unknown publisher because the files are not signed.
 
-* Put checkpoints (`.safetensors` / `.ckpt`) in `models/` and LoRAs in `loras/`, then restart the server.
-* SDXL vs SD 1.5 is detected automatically from the safetensors header, file size, or filename keywords (`xl`, `pony`, `illustrious`, ...).
-* LoRAs appear in the extension's dropdown automatically.
+To update, extract the new zip over the old folder. Your `models` and `loras` folders are kept.
 
-## Project Structure
+## Use
+
+1. Double-click **Start Server.bat** and keep its window open.
+2. In Aseprite open **File > Scripts > Aseprite Sprite Generator**.
+3. Write a prompt and click **Generate**.
+
+After the first time, the **Start Server** button in the Aseprite window can start the server too. The last model is loaded in advance, and graphics memory is freed after 10 minutes without use.
+
+## Models and LoRAs
+
+Put checkpoints (`.safetensors` or `.ckpt`) in `models` and LoRAs (`.safetensors`) in `loras`, then click **Refresh Lists** in Settings.
+
+A LoRA works best with the model type it was made for. Settings shows the type of each file, lists matching LoRAs first and marks the others with `!`. Illustrious and NoobAI LoRAs can be shared. SD 1.5 and SDXL files cannot be mixed.
+
+## Generation examples
+
+Both use [Pony Diffusion V6 XL](https://civitai.com/models/257749/pony-diffusion-v6-xl) with the [shirosu](https://civitai.com/models/493151) LoRA at strength 1.0, 64x64, 64 colors, High (1024x1024), 30 steps, CFG 7 and Faster on.
+
+The same seed and settings gave the same image every time on the test PC. Other graphics cards can differ slightly.
+
+### Full body
+
+<img src="sample/example_1.png" width="256" alt="Full body pixel art of Hatsune Miku">
+
+Seed: `4`
+
+Prompt:
 
 ```text
-├── sd_server.py            # Entry point (calls src/api_server.py)
-├── startup_script.py       # Setup & startup configuration
-├── Start Server.bat        # Setup + run server
-├── Pack Extension.bat      # Sync extension source & build package
-├── requirements.txt
-├── src/                    # Backend: api_server, sprite_pipeline, models_manager,
-│                           #   model_inspector, prompt_encoder, image_processing, pixel_snapper
-├── tests/                  # Unit tests (one file per module)
-├── models/  loras/         # Local checkpoints and LoRAs
-└── sample/                 # README images
+shirosu00, chibi, 1girl, solo, Hatsune Miku, long turquoise twintails, turquoise eyes, sleeveless outfit, necktie, cute smile, looking at viewer, full body, simple background, white background, pixel art, 16-bit sprite, sharp pixels, <lora:shirosu00-000011:1>, score_9, score_8_up, score_7_up
 ```
 
-The Lua extension source lives in a separate repo (`extension-aseprite-generator`) and is packaged with `Pack Extension.bat`.
+Negative:
 
-## Credits
+```text
+score_4, score_3, score_2, score_1, realistic, 3d, blurry, lowres, bad anatomy, extra limbs, malformed face, text, watermark, cropped, duplicate
+```
 
-Based on the original work by [Red335](https://red335.itch.io/).
+### Half body
+
+<img src="sample/example_2.png" width="256" alt="Half body pixel art of Boa Hancock">
+
+Seed: `4`
+
+Prompt:
+
+```text
+score_9, score_8_up, score_7_up, score_6_up, white background, 1girl, solo, portrait, looking at viewer, BREAK, Boa Hancock, red high collar dress, white cape, long black hair, blue eyes, smug smile, gold earrings, one piece style
+```
+
+Negative:
+
+```text
+score_6, score_5, score_4, score_3, score_2, score_1, realistic, 3d, photorealistic, blurry, lowres, bad anatomy, bad hands, extra fingers, extra arms, extra legs, malformed limbs, deformed face, mutated hands, text, watermark, signature, duplicate, cropped, worst quality
+```
+
+For a half body picture, use `portrait` and leave out `chibi` and `shirosu00`, which pull the result toward a full body.
+
+## Problems
+
+| Problem | What to do |
+| --- | --- |
+| "Server is not running" | Run `Start Server.bat` and wait for "Server ready!" |
+| "No model in the models folder" | Add a checkpoint to `models`, then click **Refresh Lists** |
+| Driver warning when starting | Update the [NVIDIA driver](https://www.nvidia.com/drivers) |
+| Out of memory | Set Quality to Fast (512x512) and close other programs that use the graphics card |
+| Installation stopped | Check the internet connection and run `Start Server.bat` again |
+
+## Development
+
+Needs [uv](https://docs.astral.sh/uv/). Clone this repository and `extension-aseprite-generator` next to each other.
+
+```powershell
+uv sync
+$env:PYTHONPATH="."; .venv\Scripts\python.exe -m unittest discover -s tests
+```
+
+`.venv\Scripts\python.exe tools\build_release.py --sync` builds the extension and updates the copy installed in Aseprite.
 
 ## License
 
-MIT License. Copyright (c) 2026 **TangTaksin**
+[MIT](LICENSE), copyright TangTaksin. Included third-party work is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Models and LoRAs have their own licenses.

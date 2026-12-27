@@ -2,6 +2,51 @@
 
 ## Python Server
 
+### [1.1.0] — 2026-12-27
+
+#### Added
+- Ready-to-use zip for GitHub Releases with `uv.exe` included; Python does not need to be installed.
+- First-run setup (`launcher.py`): checks the GPU and driver, offers to download Pony Diffusion V6 XL (resumable, SHA-256 checked) and to install the extension.
+- The last used model and LoRA load in the background when the server starts.
+- VRAM is freed after 10 minutes without use.
+- `.github/workflows/release.yml` builds a draft release when a `v*` tag is pushed.
+- `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+- Added `src/model_inspector.py` for fast architecture detection from the safetensors header.
+- Added `src/sprite_pipeline.py` (`SpritePipeline`) orchestrating generate → background removal → quantize/snap.
+- Added `src/prompt_encoder.py` (`PromptEncoder`) with batched prompt encoding.
+- Added one unit test file per module in `tests/`.
+
+- Added v-prediction checkpoint support (e.g. NoobAI v-pred), detected from the safetensors header.
+- LoRAs are fused into the model while in use (about 12% faster). Needs about 5-6 GB of free RAM plus a 2 GB reserve; otherwise the LoRA runs unfused as before.
+- Added the `fast_cfg` option to `/generate`: skips CFG for the last 40% of steps (about 20% faster on top of fusing).
+- `/bootstrap` now returns `model_families` and `lora_families` (Pony, Illustrious, NoobAI, SDXL, SD1.5), read from LoRA metadata and checkpoint weights.
+- `/generate` now returns `warnings`; if background removal fails, the image is still returned.
+
+#### Changed
+- New sprite conversion (`src/pixelizer.py`): each pixel uses the dominant color of its area instead of one sharpened sample, and the palette keeps the colors of small details. Old seeds give the same picture with cleaner colors.
+- Removed the Online/Offline and model questions at startup. Local files are used first; the internet is only used for missing files.
+- Libraries are locked in `pyproject.toml` and `uv.lock`, replacing `requirements.txt` and `startup_script.py`.
+- Models are kept in RAM based on free memory instead of a fixed limit of two.
+- Hugging Face models and LoRAs are listed only if they are already downloaded.
+- The BiRefNet revision is pinned because it runs code from its repository.
+- Disabled cuDNN benchmark: it added about 4s per server start with no gain in steps/s.
+- Invalid colors or sizes are rejected before the model runs instead of after.
+- Refactored `api_server.py`, `models_manager.py` and `image_processing.py` around the new modules.
+- Rebranded project, docs and extension package to `AsepriteSpriteGenerator.aseprite-extension`; simplified `README.md`.
+
+#### Fixed
+- Cancelling while a model is still loading no longer generates the image afterwards.
+- A missing model or LoRA file now gives a clear message instead of a long download attempt.
+- Switching LoRA or strength no longer reuses prompt embeddings from the previous LoRA.
+- LoRA strength now also applies to the text encoder for prompts over 77 tokens (old seeds may differ when strength is not 1.0).
+- Cycling through three models no longer reloads each one from disk.
+
+#### Removed
+- Removed pixel snapping: the tested pixel art LoRAs already draw on the grid, and it could drop a row of pixels.
+- Removed the unused `opencv-python` dependency and all code comments.
+- Removed `CONTEXT.md` and the `docs/` folder.
+- Removed unused routes `/models`, `/loras`, `/load_model`, `/offload_segmentation` (use `/bootstrap` and `/generate`), and CORS with the `flask-cors` dependency.
+
 ### [1.0.8] — 2026-07-12
 
 #### Added
