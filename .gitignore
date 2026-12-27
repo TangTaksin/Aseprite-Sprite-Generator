@@ -1,20 +1,20 @@
 # ==========================================
 # Project Specific Files
 # ==========================================
-# ไม่เก็บไฟล์โมเดลเพราะขนาดใหญ่เกินไป (GitHub รับได้ไม่เกิน 100MB)
+# Do not store model files because they are too large (GitHub limit is 100MB)
 models/
 loras/
 *.safetensors
 *.ckpt
 
-# ไม่เก็บไฟล์ที่เจนออกมา (Privacy & Space)
+# Do not store generated output files (Privacy & Space)
 outputs/
 
-# ไม่เก็บ Cache ของ Hugging Face / Diffusers
+# Do not store Hugging Face / Diffusers cache
 cache/
 .cache/
 
-# ไม่เก็บไฟล์คอนฟิกส่วนตัว (ถ้ามี)
+# Do not store personal config files (if any)
 config.json
 .env
 
@@ -177,7 +177,7 @@ ENV/
 env.bak/
 venv.bak/
 
-# เพิ่มส่วนนี้เพื่อรองรับ VENV_NAME ตามเวอร์ชัน Python (venv311, venv312, venv314, ฯลฯ)
+# Support VENV_NAME per Python version (venv311, venv312, venv314, etc.)
 venv[0-9]*/
 venv3*/
 
@@ -244,3 +244,8 @@ __marimo__/
 desktop.ini
 Structure .txt
 Model_Setting.txt
+
+# --- Build output / local state ---
+*.aseprite-extension
+last_model.json
+uv.exe
