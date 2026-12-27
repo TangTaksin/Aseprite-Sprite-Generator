@@ -1,6 +1,6 @@
 import threading
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from PIL import Image
 
 from src.sprite_pipeline import (
@@ -10,6 +10,8 @@ from src.sprite_pipeline import (
 )
 
 
+@patch("src.sprite_pipeline.is_lora_available", new=lambda name: True)
+@patch("src.sprite_pipeline.is_model_available", new=lambda name: True)
 class TestSpritePipeline(unittest.TestCase):
     def test_spec_from_dict_defaults(self):
         data = {
@@ -17,44 +19,33 @@ class TestSpritePipeline(unittest.TestCase):
             "steps": 25,
             "remove_background": True,
         }
-        defaults = {
-            "negative_prompt": "blurry",
-            "num_inference_steps": 16,
-            "guidance_scale": 7.5,
-        }
-        spec = SpriteGenerationSpec.from_dict(data, defaults=defaults)
+        spec = SpriteGenerationSpec.from_dict(data)
         self.assertEqual(spec.prompt, "pixel art hero")
         self.assertEqual(spec.steps, 25)
-        self.assertEqual(spec.negative_prompt, "blurry")
+        self.assertEqual(spec.negative_prompt, None)
         self.assertTrue(spec.remove_background)
         self.assertEqual(spec.pixel_width, 64)
         self.assertEqual(spec.pixel_height, 64)
 
-    def test_validate_compatibility_success(self):
-        pipeline = SpritePipeline()
-        # SDXL with SDXL LoRA
-        err = pipeline.validate_compatibility(
-            model_name="stabilityai/stable-diffusion-xl-base-1.0",
-            lora_name="nerijs/pixel-art-xl",
-        )
-        self.assertIsNone(err)
+    def test_validate_compatibility(self):
+        model = "stabilityai/stable-diffusion-xl-base-1.0"
+        SpritePipeline.validate_compatibility(model, "nerijs/pixel-art-xl")
+        SpritePipeline.validate_compatibility(model, None)
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            SpritePipeline.validate_compatibility(model, "classic_v15_lora.safetensors")
 
-        # None LoRA is always compatible
-        err_none = pipeline.validate_compatibility(
-            model_name="stabilityai/stable-diffusion-xl-base-1.0",
-            lora_name="None",
+    def test_only_given_settings_override_model_defaults(self):
+        mm, ip = MagicMock(), MagicMock()
+        mm.generate_image.return_value = (Image.new("RGB", (64, 64)), 1)
+        optional = {"num_inference_steps", "guidance_scale", "negative_prompt"}
+        pipeline = SpritePipeline(mm, ip)
+        pipeline.render_sprite(SpriteGenerationSpec(prompt="x", model_name="a_xl", negative_prompt=""))
+        self.assertFalse(optional & set(mm.generate_image.call_args.kwargs))
+        pipeline.render_sprite(
+            SpriteGenerationSpec(prompt="x", model_name="a_xl", steps=9, guidance_scale=0.0, negative_prompt="n")
         )
-        self.assertIsNone(err_none)
-
-    def test_validate_compatibility_mismatch(self):
-        pipeline = SpritePipeline()
-        # SDXL model with SD 1.5 LoRA (does not have xl/pony keywords)
-        err = pipeline.validate_compatibility(
-            model_name="stabilityai/stable-diffusion-xl-base-1.0",
-            lora_name="classic_v15_lora.safetensors",
-        )
-        self.assertIsNotNone(err)
-        self.assertIn("incompatible", err.lower())
+        sent = mm.generate_image.call_args.kwargs
+        self.assertEqual([sent[name] for name in sorted(optional)], [0.0, "n", 9])
 
     def test_empty_prompt_raises_value_error(self):
         pipeline = SpritePipeline()
@@ -79,14 +70,13 @@ class TestSpritePipeline(unittest.TestCase):
         spec = SpriteGenerationSpec(
             prompt="pixel knight",
             remove_background=True,
-            pixel_snapping=True,
         )
 
         result = pipeline.render_sprite(spec)
         self.assertIsInstance(result, GeneratedSpriteResult)
         self.assertEqual(result.seed, 12345)
         self.assertEqual(result.base64_data, "dGVzdF9iYXNlNjQ=")
-        mock_ip.remove_background.assert_called_once_with(dummy_img, threshold=0.5, auto_offload=None)
+        mock_ip.remove_background.assert_called_once_with(dummy_img, threshold=0.5)
         mock_ip.process_for_pixel_art.assert_called_once()
 
     def test_render_sprite_cancellation(self):
@@ -97,7 +87,6 @@ class TestSpritePipeline(unittest.TestCase):
         mock_mm.load_model.return_value = True
         mock_mm.default_settings = {}
 
-        # Simulate user cancelling during generation
         cancel_event = threading.Event()
         cancel_event.set()
 
@@ -108,7 +97,6 @@ class TestSpritePipeline(unittest.TestCase):
 
         with self.assertRaises(InterruptedError):
             pipeline.render_sprite(spec, cancel_event=cancel_event)
-
 
     def test_render_sprite_with_architecture_tags(self):
         mock_mm = MagicMock()
@@ -130,9 +118,7 @@ class TestSpritePipeline(unittest.TestCase):
 
         result = pipeline.render_sprite(spec)
         self.assertIsInstance(result, GeneratedSpriteResult)
-        # Verify stripped model name passed to load_model
         mock_mm.load_model.assert_called_once_with("stabilityai/stable-diffusion-xl-base-1.0")
-        # Verify stripped lora passed to generate_image
         call_kwargs = mock_mm.generate_image.call_args[1]
         self.assertEqual(call_kwargs["lora_model"], "nerijs/pixel-art-xl")
 

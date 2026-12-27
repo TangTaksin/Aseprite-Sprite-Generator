@@ -5,7 +5,7 @@ Deep module encapsulating the complete sprite generation lifecycle:
 2. Checkpoint loading & VRAM caching
 3. Stable Diffusion generation with optional step cancellation
 4. BiRefNet background segmentation with guaranteed automatic VRAM offload
-5. Color quantization and Sprite Fusion pixel grid snapping
+5. Dominant-color downscaling and palette reduction
 6. Base64 encoding for transmission
 
 All complexity lives behind a single unified interface: `render_sprite(spec)`.
@@ -13,16 +13,16 @@ All complexity lives behind a single unified interface: `render_sprite(spec)`.
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Event
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from PIL import Image
 import torch
 
 from src.image_processing import ImageProcessor
+from src.local_assets import is_lora_available, is_model_available
 from src.model_inspector import (
-    DEFAULT_SDXL_MODEL,
     clean_arch_tag,
     is_sdxl_lora,
     is_sdxl_model,
@@ -32,17 +32,17 @@ from src.models_manager import ModelManager
 log = logging.getLogger(__name__)
 
 
-def _opt_int(val: Any, default: Optional[int] = None) -> Optional[int]:
-    return int(val) if val is not None else default
+def _opt_int(val: Any) -> Optional[int]:
+    return int(val) if val is not None else None
 
 
-def _opt_float(val: Any, default: Optional[float] = None) -> Optional[float]:
-    return float(val) if val is not None else default
+def _opt_float(val: Any) -> Optional[float]:
+    return float(val) if val is not None else None
 
 
 @dataclass
 class SpriteGenerationSpec:
-    """ข้อมูลข้อกำหนดการสร้างภาพสไปรต์ (Generation Specification)"""
+    """Specification for sprite generation requests."""
 
     prompt: str
     negative_prompt: Optional[str] = None
@@ -59,23 +59,20 @@ class SpriteGenerationSpec:
     colors: int = 16
     remove_background: bool = False
     remove_background_threshold: float = 0.5
-    pixel_snapping: bool = False
-    pixel_size_override: float = 0.0
+    fast_cfg: bool = False
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any], defaults: Optional[Dict[str, Any]] = None) -> "SpriteGenerationSpec":
-        """สร้าง Spec จาก Dictionary ของ HTTP Request Data"""
-        defaults = defaults or {}
-        seed_val = _opt_int(data.get("seed"), -1)
+    def from_dict(cls, data: Dict[str, Any]) -> "SpriteGenerationSpec":
+        """Create a spec from an HTTP request dictionary."""
         return cls(
             prompt=data.get("prompt", ""),
-            negative_prompt=data.get("negative_prompt", defaults.get("negative_prompt")),
+            negative_prompt=data.get("negative_prompt"),
             model_name=data.get("model_name"),
             lora_model=data.get("lora_model"),
             lora_strength=float(data.get("lora_strength", 1.0)),
-            steps=_opt_int(data.get("steps"), defaults.get("num_inference_steps")),
-            guidance_scale=_opt_float(data.get("guidance_scale"), defaults.get("guidance_scale")),
-            seed=seed_val if seed_val is not None else -1,
+            steps=_opt_int(data.get("steps")),
+            guidance_scale=_opt_float(data.get("guidance_scale")),
+            seed=int(data["seed"]) if data.get("seed") is not None else -1,
             width=int(data.get("width", 1024)),
             height=int(data.get("height", 1024)),
             pixel_width=int(data.get("pixel_width", 64)),
@@ -83,14 +80,24 @@ class SpriteGenerationSpec:
             colors=int(data.get("colors", 16)),
             remove_background=bool(data.get("remove_background", False)),
             remove_background_threshold=float(data.get("remove_background_threshold", 0.5)),
-            pixel_snapping=bool(data.get("pixel_snapping", False)),
-            pixel_size_override=float(data.get("pixel_size", 0.0)),
+            fast_cfg=bool(data.get("fast_cfg", False)),
         )
+
+    def validate(self) -> None:
+        """Reject invalid parameters before loading the model instead of failing after diffusion."""
+        if not self.prompt or not self.prompt.strip():
+            raise ValueError("Prompt is required")
+        if not 2 <= self.colors <= 256:
+            raise ValueError("Color count must be between 2 and 256")
+        if self.pixel_width < 1 or self.pixel_height < 1:
+            raise ValueError("Sprite dimensions must be greater than 0")
+        if min(self.width, self.height) < 8 or self.width % 8 or self.height % 8:
+            raise ValueError("Image dimensions must be positive multiples of 8")
 
 
 @dataclass
 class GeneratedSpriteResult:
-    """ผลลัพธ์ของภาพสไปรต์ที่ผ่านกระบวนการสร้างและแปรรูปสมบูรณ์แล้ว"""
+    """Completed sprite generation and post-processing result."""
 
     image: Image.Image
     base64_data: str
@@ -99,13 +106,14 @@ class GeneratedSpriteResult:
     seed: int
     prompt: str
     generation_time: float
+    warnings: List[str] = field(default_factory=list)
 
 
 class SpritePipeline:
     """The Deep Generation Engine Module.
 
-    รวบรวมและควบคุมการทำงานร่วมกันระหว่าง ModelManager และ ImageProcessor
-    ภายใต้ Seam ที่ปิดสนิท รับประกันความปลอดภัยของ VRAM 100%
+    Coordinates ModelManager and ImageProcessor behind a clean seam
+    to guarantee safe VRAM lifecycle management.
     """
 
     def __init__(
@@ -120,92 +128,66 @@ class SpritePipeline:
     def device(self) -> str:
         return self.model_manager.device
 
-    @property
-    def default_model(self) -> Optional[str]:
-        return self.model_manager.default_model
+    def release_gpu(self) -> None:
+        """Release all VRAM when idle."""
+        self.model_manager.release_gpu()
+        self.image_processor.offload_segmentation_model()
 
-    @default_model.setter
-    def default_model(self, model: Optional[str]) -> None:
-        self.model_manager.default_model = model
-
-    @property
-    def offline_mode(self) -> bool:
-        return self.model_manager.offline_mode
-
-    @offline_mode.setter
-    def offline_mode(self, offline: bool) -> None:
-        self.model_manager.offline_mode = offline
-        self.image_processor.offline_mode = offline
-
-    def validate_compatibility(self, model_name: Optional[str], lora_name: Optional[str]) -> Optional[str]:
-        """ตรวจสอบความเข้ากันได้ของสถาปัตยกรรม Model และ LoRA (SD 1.5 vs SDXL)"""
-        if not lora_name:
-            return None
-        clean_lora = clean_arch_tag(lora_name)
-        if clean_lora.lower() in ("none", ""):
-            return None
-        if not model_name:
-            model_name = self.model_manager.current_model or self.model_manager.default_model or ""
-        clean_model = clean_arch_tag(model_name)
-
-        is_model_sdxl = is_sdxl_model(clean_model)
-        is_lora_sdxl = is_sdxl_lora(clean_lora)
-        if is_model_sdxl != is_lora_sdxl:
-            return "Model and LoRA incompatible! Please match versions (SD 1.5 / SDXL)."
-        return None
+    @staticmethod
+    def validate_compatibility(model_name: str, lora_name: Optional[str]) -> None:
+        """Reject a LoRA whose architecture does not match the model (SD 1.5 vs SDXL)."""
+        if lora_name and is_sdxl_model(model_name) != is_sdxl_lora(lora_name):
+            raise ValueError("Model and LoRA incompatible! Please match versions (SD 1.5 / SDXL).")
 
     def render_sprite(
         self,
         spec: SpriteGenerationSpec,
         cancel_event: Optional[Event] = None,
     ) -> GeneratedSpriteResult:
-        """ขับเคลื่อนกระบวนการสร้าง Pixel Art Sprite ครบวงจร
+        """Run the end-to-end pixel art sprite generation pipeline.
 
         Parameters:
-            spec: ข้อมูลความต้องการในการสร้างภาพ
-            cancel_event: ตัวส่งสัญญาณขอยกเลิกงานระหว่างรัน Diffusion Steps
+            spec: Generation parameters and post-processing options.
+            cancel_event: Event signaled to cancel during diffusion steps.
 
         Returns:
-            GeneratedSpriteResult พร้อมข้อมูลและภาพ Base64
+            GeneratedSpriteResult with metadata and Base64-encoded image.
         """
-        if not spec.prompt or not spec.prompt.strip():
-            raise ValueError("ไม่ได้ระบุ Prompt")
+        spec.validate()
 
         start_time = time.time()
 
-        # 1. จัดเตรียมโมเดลหลัก และ LoRA (ลบแท็ก [SDXL] / [SD1.5])
-        raw_model = (
-            spec.model_name
-            or self.model_manager.current_model
-            or self.model_manager.default_model
-            or DEFAULT_SDXL_MODEL
-        )
+        raw_model = spec.model_name or self.model_manager.current_model
+        if not raw_model:
+            raise ValueError("No model found. Put a checkpoint (.safetensors) in the models folder.")
         requested_model = clean_arch_tag(raw_model)
         clean_lora = clean_arch_tag(spec.lora_model) if spec.lora_model else None
         if clean_lora and clean_lora.lower() == "none":
             clean_lora = None
 
-        # 2. ตรวจสอบความเข้ากันได้
-        compat_error = self.validate_compatibility(requested_model, clean_lora)
-        if compat_error:
-            raise ValueError(compat_error)
+        self.validate_compatibility(requested_model, clean_lora)
+        if not is_model_available(requested_model):
+            raise ValueError(f"Model not found: {requested_model}. Put the file in the models folder or pick another model.")
+        if clean_lora and not is_lora_available(clean_lora):
+            raise ValueError(f"LoRA not found: {clean_lora}. Put the file in the loras folder or pick another LoRA.")
 
-        # 3. โหลดโมเดลขึ้น VRAM (พร้อม CPU Cache)
         if not self.model_manager.load_model(requested_model):
             raise RuntimeError(f"Failed to load model: {requested_model}")
 
-        # 4. สร้างภาพดิบด้วย Diffusion Pipeline
-        defaults = self.model_manager.default_settings
         kwargs: Dict[str, Any] = {
             "lora_model": clean_lora,
             "lora_strength": spec.lora_strength,
-            "num_inference_steps": spec.steps if spec.steps is not None else defaults.get("num_inference_steps", 16),
-            "guidance_scale": spec.guidance_scale if spec.guidance_scale is not None else defaults.get("guidance_scale", 7.5),
             "seed": spec.seed,
-            "negative_prompt": spec.negative_prompt or defaults.get("negative_prompt", ""),
             "width": spec.width,
             "height": spec.height,
+            "fast_cfg": spec.fast_cfg,
         }
+        overrides = {
+            "num_inference_steps": spec.steps,
+            "guidance_scale": spec.guidance_scale,
+            "negative_prompt": spec.negative_prompt or None,
+        }
+        kwargs.update({name: value for name, value in overrides.items() if value is not None})
 
         log.info("SpritePipeline: Generating raw image with model '%s'...", requested_model)
         raw_image, used_seed = self.model_manager.generate_image(
@@ -214,42 +196,38 @@ class SpritePipeline:
             **kwargs,
         )
 
-        # ตรวจสอบการยกเลิกหลังจบรอบ diffusion
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("Generation cancelled by user")
 
-        # 5. ลบพื้นหลัง (BiRefNet) พร้อม Smart VRAM Residency (ไม่ต้องโยกไปมาถ้า VRAM พอ)
         image = raw_image
+        warnings: List[str] = []
         if spec.remove_background:
             log.info("SpritePipeline: Removing background (threshold=%.2f)...", spec.remove_background_threshold)
-            image = self.image_processor.remove_background(
-                image,
-                threshold=spec.remove_background_threshold,
-                auto_offload=None,
-            )
+            try:
+                image = self.image_processor.remove_background(
+                    image,
+                    threshold=spec.remove_background_threshold,
+                )
+            except Exception as e:
+                log.error("Background removal failed: %s", e, exc_info=True)
+                warnings.append(f"Background removal failed: {e}")
 
-        # 6. แปลงเป็น Pixel Art ด้วย Color Quantization และ Pixel Snapping
         log.info(
-            "SpritePipeline: Converting to Pixel Art (%dx%d, %d colors, snapping=%s)...",
+            "SpritePipeline: Converting to Pixel Art (%dx%d, %d colors)...",
             spec.pixel_width,
             spec.pixel_height,
             spec.colors,
-            spec.pixel_snapping,
         )
         pixel_image = self.image_processor.process_for_pixel_art(
             image,
             target_size=(spec.pixel_width, spec.pixel_height),
             colors=spec.colors,
-            pixel_snapping=spec.pixel_snapping,
-            pixel_size_override=spec.pixel_size_override,
         )
 
-        # 7. เข้ารหัส Base64 สำหรับส่งกลับ
         img_base64 = self.image_processor.image_to_base64(pixel_image)
         generation_time = time.time() - start_time
         log.info("SpritePipeline: Complete in %.2fs", generation_time)
 
-        # 8. VRAM Hygiene: ล้างแคชเฉพาะกรณี VRAM เหลือน้อยกว่า 15% เพื่อเลี่ยง Hard CUDA Device Sync ใน Hot Loop
         if torch.cuda.is_available():
             try:
                 free_b, total_b = torch.cuda.mem_get_info()
@@ -266,4 +244,5 @@ class SpritePipeline:
             seed=used_seed,
             prompt=spec.prompt,
             generation_time=generation_time,
+            warnings=warnings,
         )

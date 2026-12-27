@@ -2,27 +2,34 @@ import logging
 import os
 import sys
 import threading
+import time
 import warnings
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import torch
 import transformers
 from diffusers.utils import logging as diffusers_logging
 from flask import Flask, jsonify, request
-from flask_cors import CORS
 
+from src.local_assets import (
+    available_loras,
+    available_models,
+    default_lora,
+    default_model,
+    load_last_used,
+    save_last_used,
+)
 from src.model_inspector import (
-    DEFAULT_LORAS,
-    DEFAULT_MODELS,
-    clean_arch_tag,
+    LORAS_DIR,
+    MODELS_DIR,
+    get_lora_family,
+    get_model_family,
     tag_lora_name,
     tag_model_name,
 )
 from src.sprite_pipeline import GeneratedSpriteResult, SpriteGenerationSpec, SpritePipeline
 from src.version import __version__
 
-# ─── Logging Setup ────────────────────────────────────────────────────────────
-# ซ่อน UserWarning เกี่ยวกับ token length ของ transformers เพื่อไม่ให้แสดงคำเตือนที่น่าสับสนใน log
 warnings.filterwarnings("ignore", category=UserWarning, module="transformers")
 
 logging.basicConfig(
@@ -30,7 +37,6 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%H:%M:%S",
 )
-# ปิด log ที่ไม่จำเป็น
 diffusers_logging.set_verbosity_error()
 transformers.logging.set_verbosity_error()
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
@@ -38,63 +44,93 @@ logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 log = logging.getLogger(__name__)
 
+HOST, PORT = "127.0.0.1", 5000
+LAUNCHER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Start Server.bat")
+IDLE_RELEASE_SECONDS = 10 * 60
+
 server_lock = threading.Lock()
-active_cancel_event: Optional[threading.Event] = None
+pending_cancel_events: List[threading.Event] = []
+preload_done = threading.Event()
+preload_done.set()
+last_activity = time.monotonic()
 
 app = Flask(__name__)
-CORS(app)
 
-# สร้าง global SpritePipeline (Deep Generation Engine)
 sprite_pipeline = SpritePipeline()
 model_manager = sprite_pipeline.model_manager
-image_processor = sprite_pipeline.image_processor
 
 
-# ─── Helper Functions ─────────────────────────────────────────────────────────
-
-def _list_files_in_dir(directory: str, extensions: tuple) -> List[str]:
-    """แสดงรายการไฟล์ในโฟลเดอร์และโฟลเดอร์ย่อยทั้งหมดที่มีนามสกุลตรงตามที่กำหนด (Recursive)"""
-    results: List[str] = []
+def _preload_last_model() -> None:
+    """Preload the last used model in the background while the user writes a prompt."""
+    global last_activity
     try:
-        os.makedirs(directory, exist_ok=True)
-        for root, _, files in os.walk(directory):
-            for f in sorted(files):
-                if f.lower().endswith(extensions):
-                    rel_path = os.path.relpath(os.path.join(root, f), directory)
-                    # จัดรูปแบบ path separator เป็น forward slash เพื่อความเข้ากันได้ข้ามแพลตฟอร์มและ Lua
-                    results.append(rel_path.replace("\\", "/"))
-        return sorted(results)
+        with server_lock:
+            state = load_last_used()
+            if state["model"]:
+                model_manager.preload(state["model"], state["lora"], state["lora_strength"])
+                log.info("Ready to generate.")
+            else:
+                log.warning("No model found. Put a checkpoint (.safetensors) in the models folder.")
     except Exception as e:
-        log.error("Error listing files in directory %s: %s", directory, e)
-        return []
+        log.warning("Preload failed, the model will load on the first request: %s", e)
+    finally:
+        last_activity = time.monotonic()
+        preload_done.set()
+    try:
+        sprite_pipeline.image_processor.download_segmentation_model()
+    except Exception as e:
+        log.warning("Background removal model not downloaded yet: %s", e)
 
 
-# ─── Routes ───────────────────────────────────────────────────────────────────
+def _release_gpu_if_idle() -> bool:
+    """Release VRAM after an idle period (skipped if a task currently holds the lock)."""
+    if not server_lock.acquire(blocking=False):
+        return False
+    try:
+        if not model_manager.model_loaded or time.monotonic() - last_activity < IDLE_RELEASE_SECONDS:
+            return False
+        log.info("Idle for %d minutes: freeing VRAM", IDLE_RELEASE_SECONDS // 60)
+        sprite_pipeline.release_gpu()
+        return True
+    finally:
+        server_lock.release()
+
+
+def _idle_loop() -> None:
+    while True:
+        time.sleep(30)
+        try:
+            _release_gpu_if_idle()
+        except Exception as e:
+            log.warning("Could not free VRAM: %s", e)
+
 
 @app.route("/generate", methods=["POST"])
 def generate() -> Tuple[Any, int]:
-    """สร้างภาพ Pixel Art สไปรต์ ผ่าน SpritePipeline Engine"""
-    global active_cancel_event
+    """Generate a pixel art sprite via SpritePipeline."""
+    global last_activity
+    cancel_event = threading.Event()
+    pending_cancel_events.append(cancel_event)
     with server_lock:
-        cancel_event = threading.Event()
-        active_cancel_event = cancel_event
-
         try:
+            if cancel_event.is_set():
+                raise InterruptedError("Cancelled while waiting")
             data = request.get_json() or {}
             prompt = data.get("prompt")
             if not prompt or not str(prompt).strip():
-                return jsonify({"success": False, "error": "ไม่ได้ระบุ Prompt"}), 400
+                return jsonify({"success": False, "error": "Prompt is required"}), 400
 
             log.info("New generation request: %s...", prompt[:30])
 
-            spec = SpriteGenerationSpec.from_dict(
-                data, defaults=sprite_pipeline.model_manager.default_settings
-            )
+            spec = SpriteGenerationSpec.from_dict(data)
 
             result: GeneratedSpriteResult = sprite_pipeline.render_sprite(
                 spec, cancel_event=cancel_event
             )
 
+            save_last_used(
+                model_manager.current_model, model_manager.current_lora, model_manager.current_lora_strength
+            )
             return jsonify({
                 "success": True,
                 "image": {
@@ -106,6 +142,7 @@ def generate() -> Tuple[Any, int]:
                 "seed": result.seed,
                 "prompt": result.prompt,
                 "generation_time": result.generation_time,
+                "warnings": result.warnings,
             }), 200
 
         except InterruptedError as e:
@@ -113,7 +150,7 @@ def generate() -> Tuple[Any, int]:
             return jsonify({
                 "success": False,
                 "cancelled": True,
-                "error": "การสร้างภาพถูกยกเลิกโดยผู้ใช้",
+                "error": "Generation cancelled by user",
             }), 200
 
         except ValueError as e:
@@ -125,16 +162,18 @@ def generate() -> Tuple[Any, int]:
             return jsonify({"success": False, "error": str(e)}), 500
 
         finally:
-            active_cancel_event = None
+            pending_cancel_events.remove(cancel_event)
+            last_activity = time.monotonic()
 
 
 @app.route("/cancel", methods=["POST"])
 def cancel_generation_route() -> Tuple[Any, int]:
-    """ส่งสัญญาณยกเลิกงานที่กำลังประมวลผลอยู่ทันทีเพื่อคืน VRAM และปลด Lock"""
-    ev = active_cancel_event
-    if ev is not None and not ev.is_set():
+    """Signal the active generation task to cancel immediately to release VRAM and the lock."""
+    events = [ev for ev in list(pending_cancel_events) if not ev.is_set()]
+    if events:
         log.info("Cancellation requested by client via /cancel")
-        ev.set()
+        for ev in events:
+            ev.set()
         return jsonify({"success": True, "message": "Cancellation requested"}), 200
     return jsonify({"success": True, "message": "No active task running"}), 200
 
@@ -150,7 +189,7 @@ def _get_health_payload() -> Dict[str, Any]:
         "status": "healthy",
         "model_loaded": model_manager.model_loaded,
         "current_model": model_manager.current_model,
-        "default_model": model_manager.default_model,
+        "loading": not preload_done.is_set(),
         "current_lora": model_manager.current_lora,
         "device": model_manager.device,
         "vram_used_gb": round(vram_used, 2),
@@ -160,22 +199,6 @@ def _get_health_payload() -> Dict[str, Any]:
     }
 
 
-def _get_tagged_models() -> List[str]:
-    models: List[str] = list(DEFAULT_MODELS)
-    for filename in _list_files_in_dir("models", (".safetensors", ".ckpt")):
-        if filename not in models:
-            models.append(filename)
-    return [tag_model_name(m) for m in models]
-
-
-def _get_tagged_loras() -> List[str]:
-    lora_models: List[str] = list(DEFAULT_LORAS)
-    for filename in _list_files_in_dir("loras", (".safetensors",)):
-        if filename not in lora_models:
-            lora_models.append(filename)
-    return [tag_lora_name(l) for l in lora_models]
-
-
 @app.route("/health", methods=["GET"])
 def health_check() -> Any:
     return jsonify(_get_health_payload())
@@ -183,98 +206,31 @@ def health_check() -> Any:
 
 @app.route("/bootstrap", methods=["GET"])
 def bootstrap() -> Any:
-    """รวมสถานะเซิร์ฟเวอร์ รายการโมเดล และรายการ LoRA ในคำขอเดียวสำหรับ Aseprite Extension"""
+    """Return server status, available models, and LoRAs in a single request for the Aseprite extension."""
     payload = _get_health_payload()
-    payload["models"] = _get_tagged_models()
-    payload["loras"] = _get_tagged_loras()
+    payload["models"] = [tag_model_name(name) for name in available_models()]
+    payload["loras"] = [tag_lora_name(name) for name in available_loras()]
+    model = default_model()
+    payload["default_model"] = tag_model_name(model) if model else None
+    payload["default_lora"] = tag_lora_name(default_lora(model))
+    payload["launcher"] = LAUNCHER_PATH
+    payload["model_families"] = {name: get_model_family(name) for name in payload["models"]}
+    payload["lora_families"] = {name: get_lora_family(name) for name in payload["loras"] if name != "None"}
     return jsonify(payload)
 
 
-@app.route("/load_model", methods=["POST"])
-def load_model_route() -> Tuple[Any, int]:
-    with server_lock:
-        try:
-            data = request.get_json()
-            model_name = data.get("model_name") if data else None
+def main() -> None:
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    os.makedirs(LORAS_DIR, exist_ok=True)
 
-            if not model_name:
-                return jsonify({"success": False, "error": "ไม่ได้ระบุ model_name"}), 400
+    log.info("Aseprite Sprite Generator v%s on %s (http://%s:%d)", __version__, sprite_pipeline.device, HOST, PORT)
+    log.info("Server ready! Keep this window open while using Aseprite.")
 
-            clean_model = clean_arch_tag(model_name)
-            log.info("Loading model via API: %s (clean: %s)", model_name, clean_model)
+    preload_done.clear()
+    threading.Thread(target=_preload_last_model, daemon=True).start()
+    threading.Thread(target=_idle_loop, daemon=True).start()
 
-            if model_manager.load_model(clean_model):
-                return jsonify({
-                    "success": True,
-                    "model": clean_model,
-                    "device": model_manager.device,
-                    "cached_models": list(model_manager.model_cache.keys()),
-                }), 200
-            return jsonify({"success": False, "error": f"ไม่สามารถโหลด {clean_model} ได้"}), 500
-
-        except Exception as e:
-            log.error("Model load error: %s", e, exc_info=True)
-            return jsonify({"success": False, "error": str(e)}), 500
-
-
-@app.route("/models", methods=["GET"])
-def list_models() -> Any:
-    return jsonify({"models": _get_tagged_models()})
-
-
-@app.route("/loras", methods=["GET"])
-def list_loras() -> Any:
-    return jsonify({"loras": _get_tagged_loras()})
-
-
-@app.route("/offload_segmentation", methods=["POST"])
-def offload_segmentation_route() -> Tuple[Any, int]:
-    """Manually offload the segmentation model to free VRAM"""
-    with server_lock:
-        try:
-            image_processor.offload_segmentation_model()
-            return jsonify({
-                "success": True,
-                "message": "Segmentation model offloaded to CPU"
-            }), 200
-        except Exception as e:
-            log.error("Error offloading segmentation model: %s", e, exc_info=True)
-            return jsonify({"success": False, "error": str(e)}), 500
-
-
-def main(default_model_to_load: Optional[str] = None, offline: bool = False) -> None:
-    if isinstance(default_model_to_load, str) and default_model_to_load.strip().lower() == "none":
-        default_model_to_load = None
-
-    print("\n" + "=" * 60)
-    print(f"ASEPRITE SPRITE GENERATOR SERVER v{__version__}")
-    print("=" * 60)
-
-    os.makedirs("models", exist_ok=True)
-    os.makedirs("loras", exist_ok=True)
-
-    sprite_pipeline.offline_mode = offline
-    sprite_pipeline.default_model = default_model_to_load
-
-    log.info("Server Configuration:")
-    log.info("  Host        : 127.0.0.1")
-    log.info("  Port        : 5000")
-    log.info("  Device      : %s", sprite_pipeline.device)
-    log.info("  Offline Mode: %s", offline)
-    log.info("  Default Model: %s (Lazy Load)", default_model_to_load)
-    log.info("Server ready at http://127.0.0.1:5000")
-    log.info("Model will load automatically on first request.")
-    print("=" * 60 + "\n")
-
-    try:
-        cli = sys.modules.get("flask.cli")
-        if cli and hasattr(cli, "show_server_banner"):
-            setattr(cli, "show_server_banner", lambda *x: None)
-
-        app.run(
-            host="127.0.0.1", port=5000, debug=False, threaded=True, use_reloader=False
-        )
-    except KeyboardInterrupt:
-        log.info("Shutting down server...")
-    except Exception as e:
-        log.error("Server error: %s", e, exc_info=True)
+    cli = sys.modules.get("flask.cli")
+    if cli and hasattr(cli, "show_server_banner"):
+        setattr(cli, "show_server_banner", lambda *x: None)
+    app.run(host=HOST, port=PORT, debug=False, threaded=True, use_reloader=False)
