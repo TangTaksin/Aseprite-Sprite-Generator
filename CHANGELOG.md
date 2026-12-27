@@ -7,6 +7,13 @@
 #### Added
 - Ready-to-use zip for GitHub Releases with `uv.exe` included; Python does not need to be installed.
 - First-run setup (`launcher.py`): checks the GPU and driver, offers to download Pony Diffusion V6 XL (resumable, SHA-256 checked) and to install the extension.
+- Low VRAM mode for cards with less than 12 GB: text encoders stay in RAM, images are decoded in tiles and the UNet makes room for background removal.
+- The launcher warns when the graphics card is too old for the included PyTorch.
+- `/generate` accepts `palette`, a list of `[r, g, b]` colors to use instead of building a palette.
+- `/generate` accepts `remove_stray_pixels`: removes single pixels that match none of their neighbors, but keeps rare colors that stand out, such as eyes and jewelry.
+- `/generate` returns `checks`: number of colors, transparent share, edges the subject touches and pixels removed. Unexpected results are added to `warnings`.
+- Thin dark lines survive downscaling better, and the grid follows images whose pixels start off the corner.
+- Plain backgrounds are saved as one exact color. Slight variations in the AI image used to become speckles of nearly identical shades.
 - The last used model and LoRA load in the background when the server starts.
 - VRAM is freed after 10 minutes without use.
 - `.github/workflows/release.yml` builds a draft release when a `v*` tag is pushed.

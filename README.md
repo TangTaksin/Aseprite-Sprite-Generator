@@ -9,13 +9,15 @@ This repository is the server. The Aseprite window lives in [extension-aseprite-
 ## Requirements
 
 - Windows 10 or 11
-- NVIDIA graphics card with 8 GB of VRAM or more, driver 580 or newer
+- NVIDIA graphics card, GTX 16 / RTX 20 series or newer, with driver 580 or newer. 12 GB of VRAM recommended, 8 GB minimum
 - 32 GB of RAM recommended. Style LoRAs run slower when RAM is short
 - About 15 GB of free disk space, plus any extra models
 - Aseprite 1.3 or newer
 - Internet for the first setup only
 
-Tested on an RTX 5070 Ti only: about 9 seconds per image at 30 steps, using up to 9 GB of VRAM.
+Tested on an RTX 5070 Ti only: about 6 seconds per image at the default 20 steps, or 9 seconds at 30 steps, using up to 9 GB of VRAM.
+
+Cards with less than 12 GB use a low VRAM mode automatically. It was tested by limiting the same card to 7 GB, not on a real 8 GB card. Images can differ slightly from normal mode.
 
 ## Install
 
@@ -32,7 +34,16 @@ To update, extract the new zip over the old folder. Your `models` and `loras` fo
 
 1. Double-click **Start Server.bat** and keep its window open.
 2. In Aseprite open **File > Scripts > Aseprite Sprite Generator**.
-3. Write a prompt and click **Generate**.
+3. Write a prompt and click **Generate**. Set **Images** to make up to 8 at once.
+
+- **Prompt Helper...** writes a prompt from a short description, with the quality tags your model needs.
+- **Use sprite palette** limits the image to the colors of the open sprite.
+- **Remove stray pixels** removes single pixels that match none of their neighbors. Rare colors such as eyes and jewelry are kept. Off by default.
+- **Check** shows the number of colors, how much is transparent, and whether the subject touches the edge of the image.
+- **Size** works best when it matches the LoRA. In our tests shirosu and Pixel_Resin draw for 64x64, fesba, sakuemonq and ElinSprite for 128x128, and ChibiPixelArt for 48x48.
+- **History...** keeps the last 50 images with their settings and seed.
+
+The defaults (64x64, 32 colors, 20 steps, CFG 7) were chosen by comparing images. 30 steps takes about 45% longer for a small difference, below 16 steps details start to go wrong, and 8 colors loses small details.
 
 After the first time, the **Start Server** button in the Aseprite window can start the server too. The last model is loaded in advance, and graphics memory is freed after 10 minutes without use.
 
@@ -93,6 +104,7 @@ For a half body picture, use `portrait` and leave out `chibi` and `shirosu00`, w
 | "Server is not running" | Run `Start Server.bat` and wait for "Server ready!" |
 | "No model in the models folder" | Add a checkpoint to `models`, then click **Refresh Lists** |
 | Driver warning when starting | Update the [NVIDIA driver](https://www.nvidia.com/drivers) |
+| "This GPU is too old" when starting | The included PyTorch needs a GTX 16 / RTX 20 series card or newer |
 | Out of memory | Set Quality to Fast (512x512) and close other programs that use the graphics card |
 | Installation stopped | Check the internet connection and run `Start Server.bat` again |
 
