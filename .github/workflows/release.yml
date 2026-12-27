@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.repository_owner }}/extension-aseprite-generator
+          ref: ${{ github.ref_name }}
+          path: extension
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Install locked libraries
+        run: uv sync --frozen
+      - name: Test
+        run: .venv\Scripts\python.exe -m unittest discover -s tests
+        env:
+          PYTHONPATH: "."
+      - name: Build
+        run: .venv\Scripts\python.exe tools\build_release.py --extension extension --uv (Get-Command uv).Source --tag $env:GITHUB_REF_NAME
+      - name: Create draft release
+        run: gh release create $env:GITHUB_REF_NAME --draft --verify-tag --title $env:GITHUB_REF_NAME --generate-notes (Get-Item dist/*.zip).FullName dist/SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
