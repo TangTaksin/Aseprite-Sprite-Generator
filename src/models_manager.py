@@ -4,8 +4,9 @@ import os
 import random
 import threading
 import warnings
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import psutil
 import torch
 from diffusers import (
     AutoencoderKL,
@@ -15,11 +16,12 @@ from diffusers import (
     StableDiffusionPipeline,
     StableDiffusionXLPipeline,
 )
+from peft.tuners.tuners_utils import BaseTunerLayer
 
-from src.model_inspector import DEFAULT_SDXL_MODEL, is_sdxl_model
+from src.local_assets import local_first
+from src.model_inspector import DEFAULT_SDXL_MODEL, MODELS_DIR, is_sdxl_model, is_v_prediction_model, lora_path
 from src.prompt_encoder import PromptEncoder
 
-# ปิดคำเตือน PyTorch Dynamo / Triton (cosmetic, ไม่กระทบการทำงาน)
 warnings.filterwarnings("ignore", category=UserWarning, module="torch._dynamo")
 warnings.filterwarnings("ignore", message=".*Dynamo detected a call to a functools.lru_cache.*")
 warnings.filterwarnings("ignore", message=".*Cannot find a working triton installation.*")
@@ -28,31 +30,29 @@ log = logging.getLogger(__name__)
 
 
 class ModelManager:
-    """จัดการการโหลดโมเดล Stable Diffusion, LoRA และ VRAM Optimization"""
+    """Manage Stable Diffusion model loading, LoRA handling, and VRAM optimization."""
 
-    # ─── Constants ────────────────────────────────────────────────────────────
-    _MAX_CACHE_SIZE: int = 2
+    _CACHE_FREE_RAM_RATIO: float = 0.25
+    _CACHE_MIN_FREE_BYTES: int = 2 * 1024**3
+    _LORA_ADAPTER: str = "sprite_lora"
+    _LORA_COMPONENTS: Tuple[str, ...] = ("unet", "text_encoder", "text_encoder_2")
+    _FUSE_RAM_RESERVE_BYTES: int = 2 * 1024**3
+    _FAST_CFG_CUTOFF: float = 0.6
     _LCM_KEYWORDS: Tuple[str, ...] = ("lcm",)
     _TRAILING_EULER_KEYWORDS: Tuple[str, ...] = ("lightning", "turbo", "hyper", "dmd2")
     _DISTILLED_KEYWORDS: Tuple[str, ...] = _LCM_KEYWORDS + _TRAILING_EULER_KEYWORDS
 
-    def __init__(self, default_model: Optional[str] = None) -> None:
+    def __init__(self) -> None:
         self.pipeline: Optional[Any] = None
         self.model_loaded: bool = False
         self.current_model: Optional[str] = None
         self.current_lora: Optional[str] = None
+        self.current_lora_strength: Optional[float] = None
+        self._original_weights: Dict[Tuple[str, str], torch.Tensor] = {}
+        self._fused_layers: List[Tuple[str, str]] = []
         self.device: str = "cuda" if torch.cuda.is_available() else "cpu"
-        # LRU cache: เก็บ pipeline บน CPU RAM สูงสุด 2 โมเดล
         self.model_cache: Dict[str, Any] = {}
-        self.offline_mode: bool = False
-        self.default_model: Optional[str] = default_model
-
-        # ⚙️ Settings สำหรับ RTX 40/50 Series (Blackwell / Ada Lovelace)
-        self.optimized_settings: Dict[str, Any] = {
-            "use_bf16": torch.cuda.is_bf16_supported() if torch.cuda.is_available() else False,
-            "cudnn_benchmark": True,
-            "float32_matmul_precision": "high",
-        }
+        self.use_bf16: bool = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
 
         self.default_settings: Dict[str, Any] = {
             "num_inference_steps": 16,
@@ -71,28 +71,18 @@ class ModelManager:
 
     @property
     def _compute_dtype(self) -> torch.dtype:
-        """เลือก precision ที่เหมาะสมกับ device (ป้องกันปัญหา fp16 บน CPU)"""
+        """Select an appropriate dtype for the target device (avoiding fp16 on CPU)."""
         if self.device != "cuda":
             return torch.float32
-        return torch.bfloat16 if self.optimized_settings["use_bf16"] else torch.float16
-
-    # ─── CUDA / Global Optimizations ─────────────────────────────────────────
+        return torch.bfloat16 if self.use_bf16 else torch.float16
 
     def _apply_global_cuda_optimizations(self) -> None:
-        """ตั้งค่าเพิ่มประสิทธิภาพ CUDA ทั่วไป"""
-        if self.device != "cuda":
-            return
-
+        """Configure general CUDA performance settings."""
         log.info("Applying RTX Global Optimizations...")
 
-        if self.optimized_settings["cudnn_benchmark"]:
-            torch.backends.cudnn.benchmark = True
-            log.info("  [OK] cuDNN Benchmark: Enabled")
-
-        precision = self.optimized_settings["float32_matmul_precision"]
         try:
-            torch.set_float32_matmul_precision(precision)
-            log.info("  [OK] TF32 Precision: %s", precision)
+            torch.set_float32_matmul_precision("high")
+            log.info("  [OK] TF32 Precision: high")
         except Exception:
             log.warning("  [WARNING] Could not set matmul precision")
 
@@ -100,7 +90,6 @@ class ModelManager:
         torch.backends.cudnn.allow_tf32 = True
         log.info("  [OK] TF32 Acceleration: Enabled")
 
-        # เปิดใช้งาน Flash / Memory Efficient / cuDNN SDPA attention kernels และปิด Math fallback
         if hasattr(torch.backends.cuda, "enable_flash_sdp"):
             torch.backends.cuda.enable_flash_sdp(True)
         if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
@@ -115,7 +104,7 @@ class ModelManager:
 
     @staticmethod
     def _apply_channels_last(pipeline: Any) -> None:
-        """ปรับ UNet และ VAE ให้อยู่ใน Channels Last (NHWC) เพื่อเร่ง Tensor Cores"""
+        """Convert UNet and VAE to channels-last (NHWC) memory format for Tensor Cores."""
         try:
             if hasattr(pipeline, "unet") and pipeline.unet is not None:
                 pipeline.unet.to(memory_format=torch.channels_last)
@@ -127,7 +116,7 @@ class ModelManager:
             log.warning("  Channels_last setup skipped: %s", e)
 
     def _set_vae_tiling(self, enabled: bool) -> None:
-        """เปิด/ปิด VAE tiling (ใช้เฉพาะภาพ >1024px เพื่อกัน OOM โดยไม่เพิ่ม overhead ภาพเล็ก)"""
+        """Toggle VAE tiling (enabled only for >1024px images to prevent OOM without small-image overhead)."""
         if self.pipeline is None:
             return
         method = "enable_tiling" if enabled else "disable_tiling"
@@ -143,7 +132,7 @@ class ModelManager:
 
     def _optimize_pipeline(self, pipeline: Any, model_type: str = "sdxl",
                            model_name: Optional[str] = None) -> Any:
-        """รีดประสิทธิภาพ Pipeline สำหรับ GPU RTX 40/50 Series"""
+        """Optimize the pipeline for RTX 40/50 Series GPUs."""
         if self.device != "cuda":
             return pipeline
 
@@ -153,7 +142,6 @@ class ModelManager:
         pipeline = pipeline.to(self.device, dtype=dtype)
         log.info("  [OK] Precision: %s", dtype)
 
-        # ปิด attention slicing (ใช้ full attention แทน — เร็วกว่าถ้ามี VRAM พอ)
         try:
             if hasattr(pipeline, "disable_attention_slicing"):
                 pipeline.disable_attention_slicing()
@@ -163,7 +151,6 @@ class ModelManager:
         log.info("  [OK] Attention: Native SDPA (PyTorch built-in)")
         self._apply_channels_last(pipeline)
 
-        # VAE slicing ช่วยลด VRAM, VAE tiling เปิดเฉพาะภาพใหญ่
         try:
             if hasattr(pipeline, "vae") and hasattr(pipeline.vae, "enable_slicing"):
                 pipeline.vae.enable_slicing()
@@ -185,7 +172,7 @@ class ModelManager:
         name: Optional[str],
         fallback_to_default: bool = True,
     ) -> None:
-        """ตั้งค่า Scheduler ให้เหมาะสมกับโมเดลหรือ LoRA (เน้นความเร็วสูงสุดและ ODE Deterministic)"""
+        """Configure a suitable scheduler for the model or LoRA (prioritizing speed and deterministic ODE)."""
         if not hasattr(pipeline, "scheduler"):
             return
 
@@ -203,8 +190,14 @@ class ModelManager:
                     timestep_spacing="trailing",
                 )
                 log.info("  [OK] Scheduler: Euler Discrete (Lightning/Hyper-SD Optimized)")
+            elif fallback_to_default and pipeline.scheduler.config.get("prediction_type") == "v_prediction":
+                pipeline.scheduler = EulerDiscreteScheduler.from_config(
+                    pipeline.scheduler.config,
+                    timestep_spacing="trailing",
+                    rescale_betas_zero_snr=True,
+                )
+                log.info("  [OK] Scheduler: Euler (v-prediction, zero-terminal-SNR)")
             elif fallback_to_default:
-                # ใช้ DPM++ 2M Karras (ODE) แทน SDE เพื่อตัดภาระการสุ่ม Gaussian noise ทุกสเต็ปบน GPU (เร่ง it/s 5-10%)
                 pipeline.scheduler = DPMSolverMultistepScheduler.from_config(
                     pipeline.scheduler.config,
                     algorithm_type="dpmsolver++",
@@ -214,43 +207,46 @@ class ModelManager:
         except Exception as e:
             log.warning("  [WARNING] Scheduler setup failed: %s", e)
 
-    # ─── CPU Cache Helpers ────────────────────────────────────────────────────
-
     def _add_to_cache(self, model_name: str, pipeline: Any) -> None:
-        """เพิ่ม pipeline (ที่ย้ายมา CPU แล้ว) เข้า LRU cache (สูงสุด 2 โมเดล)"""
-        # ถ้ามีอยู่แล้วให้ลบก่อน (เพื่อ refresh ลำดับ LRU)
+        """Add a CPU-offloaded pipeline to the LRU cache and evict older entries if RAM is low."""
         self.model_cache.pop(model_name, None)
 
-        # Evict โมเดลเก่าสุดถ้าเต็ม
-        while len(self.model_cache) >= self._MAX_CACHE_SIZE:
+        self.model_cache[model_name] = pipeline
+        del pipeline
+
+        while self.model_cache:
+            memory = psutil.virtual_memory()
+            keep_free = memory.total * self._CACHE_FREE_RAM_RATIO if len(self.model_cache) > 1 else self._CACHE_MIN_FREE_BYTES
+            if memory.available >= keep_free:
+                break
             evict_key = next(iter(self.model_cache))
-            log.info("  Evicting '%s' from CPU cache (limit: %d)", evict_key, self._MAX_CACHE_SIZE)
+            log.info("  Dropping '%s' from RAM (%.1f GB free)", evict_key, memory.available / 1024**3)
             del self.model_cache[evict_key]
             gc.collect()
 
-        self.model_cache[model_name] = pipeline
-
-    # ─── Pipeline Offload / Cleanup ───────────────────────────────────────────
-
     def _offload_current_pipeline(self) -> None:
-        """ย้าย pipeline ปัจจุบันออกจาก GPU แล้วเก็บใน CPU cache"""
+        """Move the active pipeline off GPU and store it in the CPU cache."""
         if self.pipeline is None:
             return
 
         log.info("  Offloading '%s' to CPU cache...", self.current_model)
         try:
-            self._remove_lora(silent=False)
+            self._adopt_original_weights()
+            self._remove_lora()
             self.pipeline.to("cpu")
             if self.current_model:
-                self._add_to_cache(self.current_model, self.pipeline)
+                pipeline, self.pipeline = self.pipeline, None
+                self._add_to_cache(self.current_model, pipeline)
+                del pipeline
         except Exception as e:
             log.warning("  Offload warning (clearing instead): %s", e)
             if self.current_model:
                 self.model_cache.pop(self.current_model, None)
         finally:
+            self._original_weights.clear()
+            self._fused_layers = []
             self.pipeline = None
             self.model_loaded = False
-            # ล้างแคช Embedding Tensors เพื่อคืน VRAM และป้องกัน id(text_encoder) ชนกับโมเดลใหม่
             PromptEncoder.clear_cache()
             gc.collect()
             if torch.cuda.is_available():
@@ -261,49 +257,104 @@ class ModelManager:
                 vram_used = torch.cuda.memory_allocated(0) / 1024**3
                 log.info("  VRAM after offload: %.2f GB used", vram_used)
 
-    # ─── LoRA Helpers ─────────────────────────────────────────────────────────
-
-    def _remove_lora(self, silent: bool = True) -> None:
-        """ถอด LoRA weights ออกจาก pipeline ปัจจุบัน"""
+    def _remove_lora(self) -> None:
+        """Unload LoRA weights from the active pipeline."""
         if not self.current_lora:
             return
         if self.pipeline is None or not hasattr(self.pipeline, "unload_lora_weights"):
             self.current_lora = None
             return
 
-        if not silent:
-            log.info("  Unloading LoRA: %s", self.current_lora)
+        log.info("  Unloading LoRA: %s", self.current_lora)
         try:
             self.pipeline.unload_lora_weights()
         except Exception as e:
             log.warning("  LoRA unload warning: %s", e)
+        try:
+            self._restore_original_weights()
         finally:
             self.current_lora = None
+            self.current_lora_strength = None
+            PromptEncoder.clear_cache()
             if self.pipeline:
                 self._apply_scheduler(self.pipeline, self.current_model, fallback_to_default=True)
 
+    def _base_weight(self, key: Tuple[str, str]) -> torch.nn.Parameter:
+        """Return the underlying layer weight even when wrapped by PEFT."""
+        component, path = key
+        module = getattr(self.pipeline, component).get_submodule(path)
+        return getattr(module, "base_layer", module).weight
+
+    def _adopt_original_weights(self) -> None:
+        """Reuse the RAM backup as the layer weight directly before offloading to RAM to avoid GPU round-trips."""
+        for key, original in self._original_weights.items():
+            self._base_weight(key).data = original
+        self._original_weights.clear()
+        self._fused_layers = []
+
+    def _restore_original_weights(self) -> None:
+        """Restore original weights bit-for-bit (unfuse_lora subtracts in bf16, causing cumulative drift)."""
+        for key in self._fused_layers:
+            self._base_weight(key).data.copy_(self._original_weights[key])
+        self._fused_layers = []
+        if hasattr(self.pipeline, "_merged_adapters"):
+            self.pipeline._merged_adapters = set()
+
+    def _fuse_current_lora(self) -> None:
+        """Fuse LoRA into model weights to eliminate per-step adapter overhead (~14% faster).
+
+        Falls back to unfused LoRA if free RAM is insufficient to back up original weights.
+        """
+        layers = {
+            (component, path): module.get_base_layer().weight
+            for component in self._LORA_COMPONENTS
+            if isinstance(getattr(self.pipeline, component, None), torch.nn.Module)
+            for path, module in getattr(self.pipeline, component).named_modules()
+            if isinstance(module, BaseTunerLayer)
+        }
+        if not layers:
+            return
+        missing = {key: w for key, w in layers.items() if key not in self._original_weights}
+        needed = sum(w.numel() * w.element_size() for w in missing.values())
+        if missing and psutil.virtual_memory().available < needed + self._FUSE_RAM_RESERVE_BYTES:
+            log.info("  LoRA kept unfused: not enough free RAM (needs %.1f GB)", needed / 1024**3)
+            return
+
+        for key, weight in missing.items():
+            self._original_weights[key] = weight.detach().to("cpu", copy=True)
+        self._fused_layers = list(layers)
+        self.pipeline.fuse_lora(
+            components=[c for c in self._LORA_COMPONENTS if any(c == component for component, _ in layers)]
+        )
+        self.pipeline.unload_lora_weights()
+        log.info("  [OK] LoRA fused (%d layers)", len(layers))
+
     def _apply_lora(self, lora_model: str, lora_strength: float) -> None:
-        """โหลดและ apply LoRA เข้า pipeline ปัจจุบัน
+        """Load and apply a LoRA to the active pipeline.
 
         Raises:
-            Exception: ถ้าโหลด LoRA ไม่สำเร็จ (พร้อม friendly error message)
+            Exception: If loading the LoRA fails (with a friendly error message).
         """
         if self.current_lora and self.current_lora != lora_model:
-            self._remove_lora(silent=False)
+            self._remove_lora()
 
-        lora_path = lora_model if os.path.exists(lora_model) else os.path.join("loras", lora_model)
+        local_path = lora_path(lora_model)
 
         log.info("  Loading LoRA: %s (strength: %.2f)", lora_model, lora_strength)
         try:
-            if os.path.exists(lora_path):
-                lora_dir, weight_name = os.path.split(lora_path)
-                self.pipeline.load_lora_weights(lora_dir, weight_name=weight_name)
+            if os.path.isfile(local_path):
+                lora_dir, weight_name = os.path.split(local_path)
+                self.pipeline.load_lora_weights(
+                    lora_dir, weight_name=weight_name, adapter_name=self._LORA_ADAPTER
+                )
             else:
-                self.pipeline.load_lora_weights(lora_model, local_files_only=self.offline_mode)
+                self.pipeline.load_lora_weights(
+                    lora_model, local_files_only=True, adapter_name=self._LORA_ADAPTER
+                )
             self.current_lora = lora_model
+            self.current_lora_strength = None
             log.info("  [OK] LoRA loaded: %s", lora_model)
 
-            # ตรวจสอบว่า LoRA เป็นสาย Distilled ความเร็วสูงหรือไม่ (LCM / Lightning / Turbo / Hyper-SD)
             self._apply_scheduler(self.pipeline, lora_model, fallback_to_default=False)
         except Exception as e:
             try:
@@ -315,52 +366,52 @@ class ModelManager:
 
             err_msg = str(e)
             if "size mismatch" in err_msg.lower():
-                raise Exception("Model และ LoRA ไม่รองรับกัน! กรุณาเลือก version ให้ตรงกัน (SD 1.5 / SDXL)") from e
-            raise Exception(f"โหลด LoRA ไม่สำเร็จ: {err_msg}") from e
-
-    # ─── Model Loading ────────────────────────────────────────────────────────
+                raise Exception("Model and LoRA are incompatible! Please choose matching versions (SD 1.5 / SDXL).") from e
+            raise Exception(f"Failed to load LoRA: {err_msg}") from e
 
     def _load_pipeline_from_disk(self, model_name: str, is_sdxl: bool,
-                                  precision: torch.dtype, local_only: bool) -> Any:
-        """โหลด pipeline จาก local file หรือ HuggingFace Hub
+                                  precision: torch.dtype) -> Any:
+        """Load a pipeline from a local file or Hugging Face Hub.
 
         Returns:
-            pipeline ที่โหลดสำเร็จ (ยังไม่ได้ move ไป GPU)
+            The loaded pipeline (not yet moved to GPU).
         """
-        local_model_path = os.path.join("models", model_name)
+        local_model_path = os.path.join(MODELS_DIR, model_name)
         is_local_file = os.path.isfile(local_model_path)
         log.info("  Source: %s", local_model_path if is_local_file else f"Hub ({model_name})")
 
         if is_sdxl:
-            vae = self._load_sdxl_vae(precision, local_only)
+            vae = self._load_sdxl_vae(precision)
             kwargs: Dict[str, Any] = {
                 "torch_dtype": precision,
                 "use_safetensors": True,
-                "local_files_only": local_only,
             }
             if vae is not None:
                 kwargs["vae"] = vae
             if is_local_file:
                 kwargs["config"] = DEFAULT_SDXL_MODEL
-                return StableDiffusionXLPipeline.from_single_file(local_model_path, **kwargs)
-            return StableDiffusionXLPipeline.from_pretrained(model_name, **kwargs)
+                pipeline = local_first(
+                    StableDiffusionXLPipeline.from_single_file, local_model_path, **kwargs
+                )
+                if is_v_prediction_model(model_name):
+                    pipeline.scheduler.register_to_config(prediction_type="v_prediction")
+                return pipeline
+            return StableDiffusionXLPipeline.from_pretrained(model_name, local_files_only=True, **kwargs)
 
         if is_local_file:
-            return StableDiffusionPipeline.from_single_file(
-                local_model_path, torch_dtype=precision, load_safety_checker=False, local_files_only=local_only
+            return local_first(
+                StableDiffusionPipeline.from_single_file,
+                local_model_path, torch_dtype=precision, load_safety_checker=False,
             )
         return StableDiffusionPipeline.from_pretrained(
-            model_name, torch_dtype=precision, use_safetensors=True, local_files_only=local_only
+            model_name, torch_dtype=precision, use_safetensors=True, local_files_only=True
         )
 
-    def _load_sdxl_vae(self, precision: torch.dtype,
-                        local_only: bool) -> Optional[Any]:
-        """โหลด VAE สำหรับ SDXL (fp16-fix) — คืน None ถ้าโหลดไม่ได้"""
+    def _load_sdxl_vae(self, precision: torch.dtype) -> Optional[Any]:
+        """Load the SDXL fp16-fix VAE, returning None if unavailable."""
         try:
-            vae = AutoencoderKL.from_pretrained(
-                "madebyollin/sdxl-vae-fp16-fix",
-                torch_dtype=precision,
-                local_files_only=local_only,
+            vae = local_first(
+                AutoencoderKL.from_pretrained, "madebyollin/sdxl-vae-fp16-fix", torch_dtype=precision
             )
             log.info("  [OK] Loaded SDXL VAE (fp16-fix)")
             return vae
@@ -386,26 +437,24 @@ class ModelManager:
             log.warning("Warmup skipped: %s", e)
 
     def load_model(self, model_name: str) -> bool:
-        """โหลดโมเดลหลักพร้อม CPU LRU cache สำหรับการสลับโมเดลอย่างรวดเร็ว
+        """Load a checkpoint with CPU LRU caching for fast model switching.
 
         Returns:
-            True ถ้าโหลดสำเร็จ, False ถ้าล้มเหลว
+            True if loaded successfully, False otherwise.
         """
         try:
-            # 1. โมเดลนี้อยู่บน GPU แล้ว — ไม่ต้องทำอะไร
             if self.model_loaded and self.current_model == model_name and self.pipeline is not None:
                 log.info("'%s' already on GPU. Skipping.", model_name)
                 return True
 
-            # 2. มีโมเดลอื่นอยู่ — offload ก่อน
+            cached = self.model_cache.pop(model_name, None)
             if self.pipeline is not None:
                 log.info("Model switch: '%s' → '%s'", self.current_model, model_name)
                 self._offload_current_pipeline()
 
-            # 3. ดึงจาก CPU cache (ถ้ามี)
-            if model_name in self.model_cache:
+            if cached is not None:
                 log.info("Restoring '%s' from CPU cache → GPU...", model_name)
-                self.pipeline = self.model_cache.pop(model_name)
+                self.pipeline = cached
                 if self.device == "cuda":
                     self.pipeline.to(self.device, dtype=self._compute_dtype)
                     self._apply_channels_last(self.pipeline)
@@ -414,19 +463,14 @@ class ModelManager:
                 log.info("[OK] Model restored to GPU from cache!")
                 return True
 
-            # 4. โหลดจาก disk / Hub
             log.info("Loading model: %s", model_name)
             is_sdxl = is_sdxl_model(model_name)
-            self.pipeline = self._load_pipeline_from_disk(
-                model_name, is_sdxl, self._compute_dtype, self.offline_mode
-            )
+            self.pipeline = self._load_pipeline_from_disk(model_name, is_sdxl, self._compute_dtype)
 
-            # 5. Optimize + warmup
             model_type = "sdxl" if is_sdxl else "sd15"
             self.pipeline = self._optimize_pipeline(self.pipeline, model_type, model_name)
             self._warmup_pipeline()
 
-            # 6. อัปเดต state (cache เฉพาะตอน offload ครั้งถัดไป ไม่ใช่ตอนนี้)
             self.current_model = model_name
             self.model_loaded = True
             log.info("[OK] Model '%s' ready on GPU!", model_name)
@@ -439,31 +483,49 @@ class ModelManager:
             self.current_model = None
             return False
 
-    # ─── Generation Sub-steps ─────────────────────────────────────────────────
+    def preload(self, model_name: str, lora_model: Optional[str], lora_strength: float) -> None:
+        """Preload a model and optional LoRA so the first generation does not wait."""
+        if self.load_model(model_name) and lora_model:
+            self._sync_lora(lora_model, lora_strength)
 
-    def _sync_lora(self, lora_model: Optional[str], lora_strength: float) -> Dict[str, Any]:
-        """ซิงค์สถานะ LoRA กับ pipeline ปัจจุบัน และคืน kwargs สำหรับ cross_attention"""
-        lora_active = bool(lora_model and lora_model.strip().lower() not in ("none", ""))
-        if lora_active and lora_model:
-            if self.current_lora != lora_model:
-                self._apply_lora(lora_model, lora_strength)
-            else:
-                log.info("  Reusing loaded LoRA: %s", lora_model)
-            return {"cross_attention_kwargs": {"scale": float(lora_strength)}}
+    def release_gpu(self) -> None:
+        """Release VRAM by offloading the model to RAM (the next load_model restores it automatically)."""
+        self._offload_current_pipeline()
 
-        if self.current_lora:
-            self._remove_lora(silent=False)
-        return {}
+    def _sync_lora(self, lora_model: Optional[str], lora_strength: float) -> None:
+        """Ensure the active pipeline's LoRA matches the requested LoRA and strength."""
+        if not lora_model or lora_model.strip().lower() == "none":
+            self._remove_lora()
+            self._original_weights.clear()
+            return
+        if self.current_lora == lora_model and self.current_lora_strength == lora_strength:
+            log.info("  Reusing loaded LoRA: %s", lora_model)
+            return
 
-    def _auto_tune_distilled(self, gen_params: Dict[str, Any], lora_model: Optional[str]) -> None:
-        """ปรับ steps และ CFG อัตโนมัติเมื่อตรวจพบโมเดล/LoRA สาย Distilled (Lightning / Hyper / LCM)"""
+        if self._fused_layers:
+            self._remove_lora()
+        if self.current_lora != lora_model:
+            self._apply_lora(lora_model, lora_strength)
+        PromptEncoder.clear_cache()
+        self.pipeline.set_adapters(self._LORA_ADAPTER, float(lora_strength))
+        try:
+            self._fuse_current_lora()
+        except Exception as e:
+            log.warning("  LoRA fuse failed, using unfused LoRA: %s", e, exc_info=True)
+            self._remove_lora()
+            self._apply_lora(lora_model, lora_strength)
+            self.pipeline.set_adapters(self._LORA_ADAPTER, float(lora_strength))
+        self.current_lora_strength = lora_strength
+
+    def _auto_tune_distilled(self, gen_params: Dict[str, Any], lora_model: Optional[str]) -> bool:
+        """Automatically adjust steps and CFG when a distilled model/LoRA is detected (returns True if applied)."""
         lora_lower = (lora_model or "").lower()
         curr_model_lower = (self.current_model or "").lower()
         is_distilled = any(kw in lora_lower for kw in self._DISTILLED_KEYWORDS) or any(
             kw in curr_model_lower for kw in self._DISTILLED_KEYWORDS
         )
         if not is_distilled:
-            return
+            return False
 
         current_steps = int(gen_params.get("num_inference_steps", 16))
         current_cfg = float(gen_params.get("guidance_scale", 7.5))
@@ -473,9 +535,10 @@ class ModelManager:
         if current_cfg >= 4.0:
             log.info("  [Auto-Tune] Distilled model/LoRA detected: adjusting CFG %.1f -> 1.5 (2x it/s boost)", current_cfg)
             gen_params["guidance_scale"] = 1.5
+        return True
 
     def _prepare_seed(self, raw_seed: Any) -> Tuple[torch.Generator, int]:
-        """สร้าง torch.Generator และคืน (generator, used_seed)"""
+        """Create a torch.Generator and return (generator, used_seed)."""
         generator = torch.Generator(device=self.device)
         try:
             seed_int = int(raw_seed) if raw_seed is not None else -1
@@ -492,7 +555,23 @@ class ModelManager:
         generator.manual_seed(used_seed)
         return generator, used_seed
 
-    # ─── Image Generation ─────────────────────────────────────────────────────
+    @staticmethod
+    def _build_step_callback(
+        cancel_event: Optional[threading.Event], cfg_cutoff_step: Optional[int]
+    ) -> Callable[..., Any]:
+        """Per-step callback: check for cancellation and disable CFG in late steps (halving UNet work)."""
+        def on_step_end(pipe: Any, step_index: int, timestep: Any, callback_kwargs: Any) -> Any:
+            if cancel_event is not None and cancel_event.is_set():
+                log.info("Generation cancelled by user at step %d", step_index)
+                if hasattr(pipe, "_interrupt"):
+                    pipe._interrupt = True
+                raise InterruptedError("Generation cancelled by user")
+            if cfg_cutoff_step is not None and step_index + 1 == cfg_cutoff_step:
+                pipe._guidance_scale = 1.0
+                return {name: tensor.chunk(2)[1] for name, tensor in callback_kwargs.items()}
+            return callback_kwargs
+
+        return on_step_end
 
     def generate_image(
         self,
@@ -502,28 +581,27 @@ class ModelManager:
         cancel_event: Optional[threading.Event] = None,
         **kwargs: Any,
     ) -> Tuple[Any, int]:
-        """สร้างรูปภาพด้วย Stable Diffusion พร้อมประยุกต์ใช้ LoRA
+        """Generate an image with Stable Diffusion and optional LoRA.
 
         Returns:
-            Tuple (PIL.Image, seed ที่ใช้)
+            Tuple of (PIL.Image, used_seed).
 
         Raises:
-            Exception: ถ้าโมเดลยังไม่ถูกโหลด หรือเกิดข้อผิดพลาดระหว่าง generate
+            Exception: If no model is loaded or an error occurs during generation.
         """
         if not self.model_loaded or self.pipeline is None:
-            raise RuntimeError("ยังไม่ได้โหลดโมเดลหลัก กรุณาโหลดโมเดลก่อนสร้างภาพ")
+            raise RuntimeError("No model loaded. Please load a model before generating.")
 
         log.info("Generating: '%s...'", prompt[:50])
-        pipeline_kwargs = self._sync_lora(lora_model, lora_strength)
+        self._sync_lora(lora_model, lora_strength)
 
         gen_params = self.default_settings.copy()
         gen_params.update(kwargs)
-        self._auto_tune_distilled(gen_params, lora_model)
+        is_distilled = self._auto_tune_distilled(gen_params, lora_model)
 
         is_xl = is_sdxl_model(self.current_model)
-        default_size = 1024 if is_xl else 512
-        gen_width = int(gen_params.setdefault("width", default_size))
-        gen_height = int(gen_params.setdefault("height", default_size))
+        gen_width = int(gen_params["width"])
+        gen_height = int(gen_params["height"])
 
         if "pixel art" not in prompt.lower():
             prompt += gen_params["pixel_art_prompt_suffix"]
@@ -531,32 +609,27 @@ class ModelManager:
         generator, used_seed = self._prepare_seed(gen_params.get("seed", -1))
         self._set_vae_tiling(gen_width > 1024 or gen_height > 1024)
 
-        # Encode Prompt (Support > 77 tokens via batched chunking)
         neg_prompt = gen_params.get("negative_prompt", "")
         embed_kwargs = PromptEncoder.encode(self.pipeline, prompt, neg_prompt, is_xl, self.device)
 
-        pipeline_kwargs.update({
+        pipeline_kwargs: Dict[str, Any] = {
             "width": gen_width,
             "height": gen_height,
             "num_inference_steps": int(gen_params["num_inference_steps"]),
             "guidance_scale": float(gen_params["guidance_scale"]),
             "generator": generator,
-        })
-        if "prompt_embeds" in embed_kwargs:
-            pipeline_kwargs.update(embed_kwargs)
-        else:
-            pipeline_kwargs.update({"prompt": prompt, "negative_prompt": neg_prompt})
+            **(embed_kwargs or {"prompt": prompt, "negative_prompt": neg_prompt}),
+        }
 
-        if cancel_event is not None:
-            def step_end_callback(pipe: Any, step_index: int, timestep: Any, callback_kwargs: Any) -> Any:
-                if cancel_event.is_set():
-                    log.info("Generation cancelled by user at step %d", step_index)
-                    if hasattr(pipe, "_interrupt"):
-                        pipe._interrupt = True
-                    raise InterruptedError("Generation cancelled by user")
-                return callback_kwargs
-
-            pipeline_kwargs["callback_on_step_end"] = step_end_callback
+        steps = pipeline_kwargs["num_inference_steps"]
+        cfg_cutoff_step: Optional[int] = None
+        if gen_params.get("fast_cfg") and not is_distilled and pipeline_kwargs["guidance_scale"] > 1.0:
+            cfg_cutoff_step = max(1, round(steps * self._FAST_CFG_CUTOFF))
+            pipeline_kwargs["callback_on_step_end_tensor_inputs"] = (
+                ["prompt_embeds", "add_text_embeds", "add_time_ids"] if is_xl else ["prompt_embeds"]
+            )
+        if cancel_event is not None or cfg_cutoff_step is not None:
+            pipeline_kwargs["callback_on_step_end"] = self._build_step_callback(cancel_event, cfg_cutoff_step)
 
         with torch.inference_mode():
             result = self.pipeline(**pipeline_kwargs)

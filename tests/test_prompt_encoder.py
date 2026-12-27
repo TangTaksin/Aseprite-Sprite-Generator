@@ -14,7 +14,6 @@ class DummyTokenizer:
 
     def __call__(self, text, truncation=False, return_tensors="pt"):
         mock = MagicMock()
-        # Return tensor of size [1, token_count]
         mock.input_ids = [torch.randint(100, 1000, (self.token_count,))]
         return mock
 
@@ -25,7 +24,6 @@ class TestPromptEncoder(unittest.TestCase):
         pipe.tokenizer = DummyTokenizer(token_count=30)
         pipe.tokenizer_2 = DummyTokenizer(token_count=30)
 
-        # For SDXL
         res_xl = PromptEncoder.encode(
             pipeline=pipe,
             prompt="short prompt",
@@ -35,7 +33,6 @@ class TestPromptEncoder(unittest.TestCase):
         )
         self.assertEqual(res_xl, {})
 
-        # For SD 1.5
         res_sd = PromptEncoder.encode(
             pipeline=pipe,
             prompt="short prompt",
@@ -46,7 +43,6 @@ class TestPromptEncoder(unittest.TestCase):
         self.assertEqual(res_sd, {})
 
     def test_fallback_on_error(self):
-        # A pipeline that raises an exception when accessing tokenizer
         broken_pipe = MagicMock()
         broken_pipe.tokenizer.side_effect = RuntimeError("Broken tokenizer")
 
@@ -57,8 +53,7 @@ class TestPromptEncoder(unittest.TestCase):
             is_xl=True,
             device="cpu",
         )
-        self.assertEqual(res, {"prompt": "test prompt", "negative_prompt": "test neg"})
-
+        self.assertEqual(res, {})
 
     def test_caching_behavior(self):
         PromptEncoder.clear_cache()
@@ -67,7 +62,6 @@ class TestPromptEncoder(unittest.TestCase):
         pipe.tokenizer = DummyTokenizer(token_count=100)
         pipe.tokenizer_2 = DummyTokenizer(token_count=100)
 
-        # Mock the encoders to return dummy hidden states
         mock_out1 = MagicMock()
         mock_out1.hidden_states = [torch.randn(1, 77, 768) for _ in range(12)]
         pipe.text_encoder.return_value = mock_out1
@@ -86,7 +80,6 @@ class TestPromptEncoder(unittest.TestCase):
         )
         self.assertIn("prompt_embeds", res1)
 
-        # Second call with same inputs should hit cache directly
         res2 = PromptEncoder.encode(
             pipeline=pipe,
             prompt="long prompt " * 20,
@@ -126,12 +119,10 @@ class TestPromptEncoder(unittest.TestCase):
             is_xl=True,
             device="cpu",
         )
-        # 120 tokens -> 2 chunks -> (1, 154, 2048) and chunk-0 pooled (1, 1280)
         self.assertEqual(tuple(res["prompt_embeds"].shape), (1, 154, 2048))
         self.assertEqual(tuple(res["negative_prompt_embeds"].shape), (1, 154, 2048))
         self.assertEqual(tuple(res["pooled_prompt_embeds"].shape), (1, 1280))
         self.assertEqual(float(res["pooled_prompt_embeds"][0, 0]), 0.0)
-        # Batched: each encoder called twice (once for prompt, once for negative_prompt)
         self.assertEqual(pipe.text_encoder.call_count, 2)
         self.assertEqual(pipe.text_encoder_2.call_count, 2)
 
@@ -165,9 +156,7 @@ class TestPromptEncoder(unittest.TestCase):
         try:
             PromptEncoder.encode(pipe, "p1", "n", False, "cpu")
             PromptEncoder.encode(pipe, "p2", "n", False, "cpu")
-            # Refresh p1 so p2 becomes least-recently-used
             PromptEncoder.encode(pipe, "p1", "n", False, "cpu")
-            # Insert p3 -> should evict p2, keeping p1 and p3
             PromptEncoder.encode(pipe, "p3", "n", False, "cpu")
             cached_prompts = [k[1] for k in PromptEncoder._cache.keys()]
             self.assertEqual(cached_prompts, ["p1", "p3"])

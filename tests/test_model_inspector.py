@@ -30,7 +30,7 @@ class TestModelInspector(unittest.TestCase):
             "runwayml/stable-diffusion-v1-5",
             "v1-5-pruned-emaonly.safetensors",
             "dreamshaper_8.safetensors",
-            "excel_spreadsheet_generator.ckpt",  # "excel" should not trigger "xl"
+            "excel_spreadsheet_generator.ckpt",
             "",
             None,
         ]
@@ -43,7 +43,6 @@ class TestModelInspector(unittest.TestCase):
             "nerijs/pixel-art-xl",
             "ntc-ai/SDXL-LoRA-slider.pixel-art",
             "Pony_Mpixel_cha2.safetensors",
-            "Huttaburger-illus_Fp.safetensors",
             "Pony_shirosu0011.safetensors",
             "ElinSpriteNoobLocon_byKonan.safetensors",
             "ChibiPixelArt_XLPD.safetensors",
@@ -64,7 +63,6 @@ class TestModelInspector(unittest.TestCase):
         for lora in sd15_loras:
             with self.subTest(lora=lora):
                 self.assertFalse(is_sdxl_lora(lora))
-
 
     def test_clean_arch_tag(self):
         self.assertEqual(clean_arch_tag("[SDXL] stabilityai/model"), "stabilityai/model")
@@ -97,6 +95,80 @@ class TestModelInspector(unittest.TestCase):
             self.assertEqual(info.hits, 1)
         finally:
             os.remove(tmp_path)
+
+    def test_v_prediction_detection(self):
+        import json
+        import os
+        import struct
+        import tempfile
+        from unittest.mock import patch
+        import src.model_inspector as mi
+
+        cases = {
+            "marker": ({"v_pred": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]}}, True),
+            "metadata": ({"__metadata__": {"modelspec.predict_key": "v"}}, True),
+            "epsilon": ({"__metadata__": {"modelspec.predict_key": "epsilon"}}, False),
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mi, "MODELS_DIR", tmp):
+            for name, (header, expected) in cases.items():
+                raw = json.dumps(header).encode("utf-8")
+                with open(os.path.join(tmp, f"{name}.safetensors"), "wb") as f:
+                    f.write(struct.pack("<Q", len(raw)) + raw)
+                with self.subTest(name=name):
+                    self.assertEqual(mi.is_v_prediction_model(f"{name}.safetensors"), expected)
+            self.assertFalse(mi.is_v_prediction_model("missing.safetensors"))
+            self.assertFalse(mi.is_v_prediction_model(None))
+
+    def test_lora_family(self):
+        import json
+        import os
+        import struct
+        import tempfile
+        from unittest.mock import patch
+        import src.model_inspector as mi
+
+        illustrious_hash = "3e15ba00387db678ab4a099f75771c4f5ac67fda9e7100a01d263eaf30145aa9"
+        cases = {
+            "[SDXL] pony_named": ({"ss_sd_model_name": "illustriousXL_v01.safetensors"}, "Illustrious"),
+            "[SDXL] by_hash": ({"ss_sd_model_name": "889818.safetensors", "ss_new_sd_model_hash": illustrious_hash}, "Illustrious"),
+            "[SDXL] a": ({"ss_sd_model_name": "noobaiXL.safetensors"}, "NoobAI"),
+            "[SDXL] Pony_b": ({}, "Pony"),
+            "[SDXL] c": ({}, "SDXL"),
+            "[SD1.5] d": ({}, "SD1.5"),
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mi, "LORAS_DIR", tmp):
+            for tagged, (metadata, expected) in cases.items():
+                raw = json.dumps({"__metadata__": metadata}).encode("utf-8")
+                with open(os.path.join(tmp, f"{clean_arch_tag(tagged)}.safetensors"), "wb") as f:
+                    f.write(struct.pack("<Q", len(raw)) + raw)
+                with self.subTest(name=tagged):
+                    self.assertEqual(mi.get_lora_family(f"{tagged}.safetensors"), expected)
+
+    def test_model_family_uses_weights_over_name(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+        import torch
+        from safetensors.torch import save_file
+        import src.model_inspector as mi
+
+        pony = torch.tensor(mi._family_signatures()["Pony"]).reshape(16, 16)
+        illustrious = torch.tensor(mi._family_signatures()["Illustrious"]).reshape(16, 16)
+        cases = {
+            "mystery_xl": (pony * 1.03, "Pony"),
+            "noob_mix_xl": (illustrious, "NoobAI"),
+            "pony_named_xl": (illustrious, "Illustrious"),
+            "unrelated_xl": (torch.zeros(16, 16), "SDXL"),
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mi, "MODELS_DIR", tmp):
+            for name, (block, expected) in cases.items():
+                weight = torch.zeros(20, 20)
+                weight[:16, :16] = block
+                save_file({mi._SIGNATURE_KEY: weight}, os.path.join(tmp, f"{name}.safetensors"))
+                with self.subTest(name=name):
+                    self.assertEqual(mi.get_model_family(f"{name}.safetensors"), expected)
+        self.assertEqual(mi.get_model_family("runwayml/stable-diffusion-v1-5"), "SD1.5")
+        self.assertEqual(mi.get_model_family("stabilityai/stable-diffusion-xl-base-1.0"), "SDXL")
 
     def test_tag_model_name(self):
         self.assertEqual(tag_model_name("stabilityai/stable-diffusion-xl-base-1.0"), "[SDXL] stabilityai/stable-diffusion-xl-base-1.0")

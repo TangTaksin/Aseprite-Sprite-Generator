@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import torch
 
@@ -13,10 +14,10 @@ class TestModelManager(unittest.TestCase):
         self.assertEqual(mm._compute_dtype, torch.float32)
 
         mm.device = "cuda"
-        mm.optimized_settings["use_bf16"] = True
+        mm.use_bf16 = True
         self.assertEqual(mm._compute_dtype, torch.bfloat16)
 
-        mm.optimized_settings["use_bf16"] = False
+        mm.use_bf16 = False
         self.assertEqual(mm._compute_dtype, torch.float16)
 
     def test_apply_scheduler_variants(self):
@@ -46,7 +47,6 @@ class TestModelManager(unittest.TestCase):
             )
             self.assertEqual(pipe.scheduler, "dpm")
 
-        # Non-distilled LoRA should keep base scheduler untouched when fallback_to_default=False
         pipe = MagicMock()
         pipe.scheduler = "base_sched"
         mm._apply_scheduler(pipe, "pixel-art-xl.safetensors", fallback_to_default=False)
@@ -79,10 +79,21 @@ class TestModelManager(unittest.TestCase):
     def test_cache_eviction_and_offload_clears_prompt_cache(self):
         mm = ModelManager()
         mm.device = "cpu"
-        mm._add_to_cache("m1", MagicMock())
-        mm._add_to_cache("m2", MagicMock())
-        mm._add_to_cache("m3", MagicMock())
-        self.assertEqual(list(mm.model_cache.keys()), ["m2", "m3"])
+        gb = 1024**3
+        ram = SimpleNamespace(total=32 * gb, available=20 * gb)
+        ram_patch = patch("src.models_manager.psutil.virtual_memory", return_value=ram)
+        ram_patch.start()
+        self.addCleanup(ram_patch.stop)
+        for name in ("m1", "m2", "m3"):
+            mm._add_to_cache(name, MagicMock())
+        self.assertEqual(list(mm.model_cache), ["m1", "m2", "m3"])
+        ram.available = 5 * gb
+        mm._add_to_cache("m4", MagicMock())
+        self.assertEqual(list(mm.model_cache), ["m4"])
+        ram.available = 1 * gb
+        mm._add_to_cache("m5", MagicMock())
+        self.assertEqual(list(mm.model_cache), [])
+        ram.available = 20 * gb
 
         PromptEncoder._cache[(1, "a", "b", True, "cpu")] = {"prompt_embeds": torch.zeros(1)}
         mm.pipeline = MagicMock()

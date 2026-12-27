@@ -14,7 +14,7 @@ log = logging.getLogger(__name__)
 
 
 class PromptEncoder:
-    """เข้ารหัส Prompt และ Negative Prompt รองรับความยาวไม่จำกัด (>77 tokens) ด้วยเทคนิค Chunking พร้อม LRU Cache"""
+    """Encode prompts and negative prompts of unlimited length (>77 tokens) via chunking with an LRU cache."""
 
     _cache: OrderedDict[Tuple[int, str, str, bool, str], Dict[str, Any]] = OrderedDict()
     _MAX_CACHE_SIZE: int = 16
@@ -23,7 +23,7 @@ class PromptEncoder:
 
     @classmethod
     def clear_cache(cls) -> None:
-        """ล้างแคช Embedding ทั้งหมด"""
+        """Clear all cached embeddings."""
         cls._cache.clear()
 
     @classmethod
@@ -35,13 +35,13 @@ class PromptEncoder:
         is_xl: bool,
         device: str,
     ) -> Dict[str, Any]:
-        """ประมวลผล Text Prompt ให้เป็น Embedding Tensors สำหรับ Diffusion Pipeline
+        """Encode text prompts into embedding tensors for a diffusion pipeline.
 
         Returns:
-            Dict ของพารามิเตอร์ embeddings สำหรับ pipeline:
-            - สำหรับ SDXL: prompt_embeds, negative_prompt_embeds, pooled_prompt_embeds, negative_pooled_prompt_embeds
-            - สำหรับ SD 1.5: prompt_embeds, negative_prompt_embeds
-            - หรือส่งคืน dict เปล่า {} หาก prompt สั้นไม่เกิน 77 tokens เพื่อให้ pipeline ใช้ standard handling
+            Dict of embedding kwargs for the pipeline:
+            - For SDXL: prompt_embeds, negative_prompt_embeds, pooled_prompt_embeds, negative_pooled_prompt_embeds
+            - For SD 1.5: prompt_embeds, negative_prompt_embeds
+            - Or an empty dict {} if all prompts are <= 77 tokens or encoding fails, so the pipeline uses standard handling.
         """
         encoder_id = id(getattr(pipeline, "text_encoder", None))
         cache_key = (encoder_id, prompt, negative_prompt, is_xl, device)
@@ -57,7 +57,6 @@ class PromptEncoder:
             else:
                 result = cls._encode_sd15(pipeline, prompt, negative_prompt, device)
 
-            # เก็บลงแคชหากมีการคำนวณ Embedding Tensors ออกมา
             if "prompt_embeds" in result:
                 if len(cls._cache) >= cls._MAX_CACHE_SIZE:
                     cls._cache.popitem(last=False)
@@ -66,14 +65,11 @@ class PromptEncoder:
             return result
         except Exception as e:
             log.error("Failed to encode long prompt using chunking, falling back to standard: %s", e, exc_info=True)
-            return {
-                "prompt": prompt,
-                "negative_prompt": negative_prompt,
-            }
+            return {}
 
     @classmethod
     def _tokenize_to_chunks(cls, tokenizer: Any, text: str) -> Tuple[int, List[List[int]]]:
-        """แปลงข้อความเป็น token IDs และแบ่งเป็น chunks ขนาด 75 tokens (ไม่รวม BOS/EOS)"""
+        """Tokenize text into token IDs and split into 75-token chunks (excluding BOS/EOS)."""
         ids = tokenizer(text, truncation=False, return_tensors="pt").input_ids[0]
         bos, eos = tokenizer.bos_token_id, tokenizer.eos_token_id
         clean_tokens = [t for t in ids.tolist() if t not in (bos, eos)]
@@ -91,7 +87,7 @@ class PromptEncoder:
         target_chunks: int,
         device: str,
     ) -> torch.Tensor:
-        """รวม chunks เป็น Batched Tensor ขนาด (target_chunks, 77) เพื่อประมวลผลรวดเดียวบน GPU"""
+        """Pack chunks into a batched tensor of shape (target_chunks, 77) for a single GPU forward pass."""
         bos = tokenizer.bos_token_id
         eos = tokenizer.eos_token_id
         pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos
@@ -124,7 +120,6 @@ class PromptEncoder:
         n_len_1, n_chunks_1 = cls._tokenize_to_chunks(tokenizer_1, negative_prompt)
         n_len_2, n_chunks_2 = cls._tokenize_to_chunks(tokenizer_2, negative_prompt)
 
-        # หาก prompt ทั้งหมดมีความยาวไม่เกิน 77 tokens ให้ส่งคืนค่าว่างเพื่อใช้ standard processing
         if max(p_len_1, p_len_2, n_len_1, n_len_2) <= cls._CLIP_MAX_TOKENS:
             return {}
 
@@ -137,11 +132,9 @@ class PromptEncoder:
         nt2 = cls._chunks_to_batch_tensor(tokenizer_2, n_chunks_2, max_chunks, device)
 
         with torch.inference_mode():
-            # text_encoder_1 (CLIP ViT-L) — ประมวลผลทุก chunk พร้อมกันใน 1 forward pass
             p_emb1 = text_encoder_1(t1, output_hidden_states=True).hidden_states[-2]
             n_emb1 = text_encoder_1(nt1, output_hidden_states=True).hidden_states[-2]
 
-            # text_encoder_2 (CLIP ViT-G)
             enc_2_p_out = text_encoder_2(t2, output_hidden_states=True)
             p_emb2 = enc_2_p_out.hidden_states[-2]
             pooled_p_embed = enc_2_p_out.text_embeds[:1]
@@ -150,7 +143,6 @@ class PromptEncoder:
             n_emb2 = enc_2_n_out.hidden_states[-2]
             pooled_n_embed = enc_2_n_out.text_embeds[:1]
 
-        # แปลง (N, 77, D) -> (1, N * 77, D) แล้วต่อ feature dim ระหว่างสอง CLIP encoders
         p_emb1_flat = p_emb1.reshape(1, -1, p_emb1.shape[-1])
         p_emb2_flat = p_emb2.reshape(1, -1, p_emb2.shape[-1])
         n_emb1_flat = n_emb1.reshape(1, -1, n_emb1.shape[-1])
