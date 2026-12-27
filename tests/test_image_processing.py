@@ -9,47 +9,15 @@ from src.image_processing import ImageProcessor
 
 class TestImageProcessing(unittest.TestCase):
     def setUp(self):
-        self.proc = ImageProcessor(device="cpu", offline_mode=True)
+        self.proc = ImageProcessor(device="cpu")
 
-    def test_process_for_pixel_art_standard_and_alpha_threshold(self):
+    def test_alpha_is_binary_and_kept(self):
         img = Image.new("RGBA", (128, 128), (200, 100, 50, 200))
-        # Bottom half transparent below threshold
-        for y in range(64, 128):
-            for x in range(128):
-                img.putpixel((x, y), (200, 100, 50, 50))
-
-        out = self.proc.process_for_pixel_art(
-            img,
-            target_size=(32, 32),
-            colors=8,
-            alpha_threshold=128,
-            enhance_contrast=1.2,
-            sharpen_amount=1.0,
-            pixel_snapping=False,
-        )
-        self.assertEqual(out.size, (32, 32))
-        self.assertEqual(out.mode, "RGBA")
-        self.assertEqual(out.getpixel((0, 0))[3], 255)
+        img.paste((200, 100, 50, 50), (0, 64, 128, 128))
+        out = self.proc.process_for_pixel_art(img, target_size=(32, 32), colors=8)
+        self.assertEqual((out.size, out.mode), ((32, 32), "RGBA"))
+        self.assertEqual(out.getpixel((0, 0)), (200, 100, 50, 255))
         self.assertEqual(out.getpixel((0, 31))[3], 0)
-
-    def test_process_for_pixel_art_pixel_snapping_and_fallback(self):
-        img = Image.new("RGB", (64, 64), (10, 120, 240))
-        out = self.proc.process_for_pixel_art(
-            img,
-            target_size=(16, 16),
-            colors=4,
-            pixel_snapping=True,
-        )
-        self.assertEqual(out.size, (16, 16))
-
-        with patch("src.image_processing.PixelSnapper.snap", side_effect=RuntimeError("snap fail")):
-            fallback_out = self.proc.process_for_pixel_art(
-                img,
-                target_size=(16, 16),
-                colors=4,
-                pixel_snapping=True,
-            )
-            self.assertEqual(fallback_out.size, (16, 16))
 
     def test_process_for_pixel_art_invalid_colors_raises(self):
         img = Image.new("RGB", (32, 32), (0, 0, 0))

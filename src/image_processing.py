@@ -6,28 +6,31 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image, ImageEnhance, ImageFilter
+from PIL import Image
 from torchvision import transforms
+from huggingface_hub import snapshot_download
 from transformers import AutoModelForImageSegmentation
 
-from src.pixel_snapper import PixelSnapper
+from src.local_assets import hub_has_weights, local_first
+from src.pixelizer import pixelize
 
 log = logging.getLogger(__name__)
+
+BIREFNET_REPO = "zhengpeng7/BiRefNet"
+BIREFNET_REVISION = "ee8863f3d5a45cee9a24359528309b5b8b8ced06"
 
 
 class ImageProcessor:
     """Processes images: background removal (BiRefNet) and pixel art color quantization."""
 
-    def __init__(self, device: str = "cuda", offline_mode: bool = False):
+    def __init__(self, device: str = "cuda"):
         self.device = device
-        self.offline_mode = offline_mode
         self.segmentation_model: Optional[Any] = None
         self.segmentation_processor: Optional[Any] = None
 
     def load_segmentation_model(self) -> bool:
         """Loads the BiRefNet model for background removal (Load Once, Keep Resident)."""
         if self.segmentation_model and self.segmentation_processor:
-            # Model already loaded, ensure it's on the correct device
             model_device = next(self.segmentation_model.parameters()).device
             if model_device != torch.device(self.device):
                 self.segmentation_model.to(self.device)
@@ -35,7 +38,6 @@ class ImageProcessor:
 
         log.info("Loading BiRefNet for background removal (will keep resident in memory)...")
         try:
-            model_name = "zhengpeng7/BiRefNet"
             self.segmentation_processor = transforms.Compose(
                 [
                     transforms.Resize((1024, 1024), interpolation=transforms.InterpolationMode.BILINEAR),
@@ -44,10 +46,11 @@ class ImageProcessor:
                 ]
             )
 
-            self.segmentation_model = AutoModelForImageSegmentation.from_pretrained(
-                model_name,
+            self.segmentation_model = local_first(
+                AutoModelForImageSegmentation.from_pretrained,
+                BIREFNET_REPO,
+                revision=BIREFNET_REVISION,
                 trust_remote_code=True,
-                local_files_only=self.offline_mode,
                 torch_dtype=torch.float16 if self.device == "cuda" else torch.float32,
             )
 
@@ -70,6 +73,15 @@ class ImageProcessor:
             log.error("Error loading BiRefNet: %s", e)
             return False
 
+    @staticmethod
+    def download_segmentation_model() -> None:
+        """Preload BiRefNet weights so the first background removal does not time out downloading."""
+        if not hub_has_weights(BIREFNET_REPO, revision=BIREFNET_REVISION):
+            log.info("Downloading the background removal model (first time only)...")
+            snapshot_download(
+                BIREFNET_REPO, revision=BIREFNET_REVISION, allow_patterns=["*.json", "*.py", "*.safetensors"]
+            )
+
     def offload_segmentation_model(self) -> None:
         """Move BiRefNet to CPU to free VRAM after use"""
         if self.segmentation_model is not None:
@@ -86,23 +98,19 @@ class ImageProcessor:
         self,
         pil_image: Image.Image,
         threshold: float = 0.5,
-        auto_offload: Optional[bool] = None,
     ) -> Image.Image:
         """Removes the background of the image using BiRefNet.
 
-        If auto_offload is None (smart default), checks available VRAM: keeps BiRefNet
-        resident on GPU when sufficient VRAM (>10GB total, >2.5GB free) to save
+        Keeps BiRefNet resident on GPU when sufficient VRAM (>10GB total, >2.5GB free) to save
         200-350ms of CPU-GPU transfer overhead per sprite generation.
         """
-        if auto_offload is None:
-            auto_offload = True
-            if torch.cuda.is_available():
-                try:
-                    free_b, total_b = torch.cuda.mem_get_info()
-                    if total_b >= 10 * (1024**3) and free_b >= 2.5 * (1024**3):
-                        auto_offload = False
-                except Exception:
-                    auto_offload = True
+        auto_offload = True
+        if torch.cuda.is_available():
+            try:
+                free_b, total_b = torch.cuda.mem_get_info()
+                auto_offload = total_b < 10 * (1024**3) or free_b < 2.5 * (1024**3)
+            except Exception as e:
+                log.debug("Could not read free VRAM: %s", e)
 
         if not self.load_segmentation_model():
             raise RuntimeError("Failed to load background removal model")
@@ -139,7 +147,6 @@ class ImageProcessor:
                 mask = torch.sigmoid(mask).squeeze(0).squeeze(0)
                 binary_mask = (mask > threshold).cpu().numpy().astype(np.uint8)
 
-                # Clear intermediate tensors immediately to minimize peak VRAM
                 del input_tensor, outputs, logits, mask
 
             mask_image = Image.fromarray(binary_mask * 255, mode="L")
@@ -149,101 +156,29 @@ class ImageProcessor:
             log.info("Background removal complete")
             return rgba_image
 
-        except Exception as e:
-            log.error("Error during background removal: %s", e)
-            return pil_image.convert("RGBA")
         finally:
             if auto_offload:
                 self.offload_segmentation_model()
-
-    @staticmethod
-    def _resize_and_quantize(
-        image: Image.Image,
-        alpha: Optional[Image.Image],
-        target_size: Tuple[int, int],
-        colors: int,
-    ) -> Tuple[Image.Image, Optional[Image.Image]]:
-        """ปรับขนาดภาพด้วย Nearest Neighbor และจัดกลุ่มสี (Median Cut) โดยรักษาขอบคมชัด"""
-        image = image.resize(target_size, Image.NEAREST)
-        if colors > 0:
-            image = image.quantize(
-                colors=colors, method=Image.MEDIANCUT, dither=Image.NONE
-            ).convert("RGB")
-        if alpha is not None:
-            alpha = alpha.resize(target_size, Image.NEAREST)
-        return image, alpha
 
     def process_for_pixel_art(
         self,
         image: Image.Image,
         target_size: Tuple[int, int] = (64, 64),
         colors: int = 16,
-        alpha_threshold: int = 128,
-        enhance_contrast: float = 1.0,
-        sharpen_amount: float = 2.0,
-        pixel_snapping: bool = False,
-        pixel_size_override: float = 0.0,
     ) -> Image.Image:
-        """Processes the image to convert it into pixel art with sharp edges and a fixed color palette."""
-        log.info("Converting to Pixel Art: size %s, colors %d, snapping %s", target_size, colors, pixel_snapping)
-
+        """Convert an image into a target_size sprite using at most `colors` colors (preserving transparency)."""
         if colors < 2:
             raise ValueError("Number of colors must be greater than or equal to 2")
 
         alpha: Optional[Image.Image] = None
         if image.mode in ("RGBA", "LA", "PA", "P"):
-            try:
-                temp_image = image.convert("RGBA")
-                extracted_alpha = temp_image.getchannel("A")
-
-                # Use a Lookup Table (LUT) to threshold the alpha channel
-                lut = [255 if i >= alpha_threshold else 0 for i in range(256)]
-                alpha = extracted_alpha.point(lut)
-                image = temp_image.convert("RGB")
-            except Exception as e:
-                log.warning("Warning processing alpha: %s", e)
-
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-
-        if enhance_contrast != 1.0:
-            image = ImageEnhance.Contrast(image).enhance(enhance_contrast)
-
-        if sharpen_amount > 0:
-            image = image.filter(
-                ImageFilter.UnsharpMask(
-                    radius=1, percent=int(100 * sharpen_amount), threshold=2
-                )
-            )
-
-        if pixel_snapping:
-            log.info("Running Pixel Snapping workflow via PixelSnapper...")
-            try:
-                image, alpha = PixelSnapper.snap(
-                    image=image,
-                    target_size=target_size,
-                    colors=colors,
-                    pixel_size_override=pixel_size_override,
-                    alpha=alpha,
-                )
-            except Exception as e:
-                log.error("Error during Pixel Snapping: %s. Falling back to default resizing.", e, exc_info=True)
-                image, alpha = self._resize_and_quantize(image, alpha, target_size, colors)
-        else:
-            image, alpha = self._resize_and_quantize(image, alpha, target_size, colors)
-
-        # Force output to exactly target_size to ensure Aseprite canvas alignment
-        if image.size != target_size:
-            image = image.resize(target_size, Image.NEAREST)
-        if alpha is not None and alpha.size != target_size:
-            alpha = alpha.resize(target_size, Image.NEAREST)
-
-        if alpha is not None:
             image = image.convert("RGBA")
-            image.putalpha(alpha)
+            alpha = image.getchannel("A")
 
-        log.info("Pixel art processing successful")
-        return image
+        sprite, sprite_alpha = pixelize(image.convert("RGB"), alpha, target_size, colors)
+        if sprite_alpha is not None:
+            sprite.putalpha(sprite_alpha)
+        return sprite
 
     def image_to_base64(self, image: Image.Image) -> str:
         """Converts a PIL Image into a base64 encoded string for API transmission."""
