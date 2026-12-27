@@ -26,6 +26,17 @@ class PromptEncoder:
         """Clear all cached embeddings."""
         cls._cache.clear()
 
+    @staticmethod
+    def _cache_key(
+        pipeline: Any, prompt: str, negative_prompt: str, is_xl: bool, device: str
+    ) -> Tuple[int, str, str, bool, str]:
+        return id(getattr(pipeline, "text_encoder", None)), prompt, negative_prompt, is_xl, device
+
+    @classmethod
+    def is_cached(cls, pipeline: Any, prompt: str, negative_prompt: str, is_xl: bool, device: str) -> bool:
+        """Tell whether `encode` can answer without running the text encoders."""
+        return cls._cache_key(pipeline, prompt, negative_prompt, is_xl, device) in cls._cache
+
     @classmethod
     def encode(
         cls,
@@ -41,10 +52,9 @@ class PromptEncoder:
             Dict of embedding kwargs for the pipeline:
             - For SDXL: prompt_embeds, negative_prompt_embeds, pooled_prompt_embeds, negative_pooled_prompt_embeds
             - For SD 1.5: prompt_embeds, negative_prompt_embeds
-            - Or an empty dict {} if all prompts are <= 77 tokens or encoding fails, so the pipeline uses standard handling.
+            - Or an empty dict {} if encoding fails, so the pipeline uses standard handling.
         """
-        encoder_id = id(getattr(pipeline, "text_encoder", None))
-        cache_key = (encoder_id, prompt, negative_prompt, is_xl, device)
+        cache_key = cls._cache_key(pipeline, prompt, negative_prompt, is_xl, device)
 
         if cache_key in cls._cache:
             cls._cache.move_to_end(cache_key)
@@ -64,11 +74,11 @@ class PromptEncoder:
 
             return result
         except Exception as e:
-            log.error("Failed to encode long prompt using chunking, falling back to standard: %s", e, exc_info=True)
+            log.error("Failed to encode prompt, falling back to standard: %s", e, exc_info=True)
             return {}
 
     @classmethod
-    def _tokenize_to_chunks(cls, tokenizer: Any, text: str) -> Tuple[int, List[List[int]]]:
+    def _tokenize_to_chunks(cls, tokenizer: Any, text: str) -> List[List[int]]:
         """Tokenize text into token IDs and split into 75-token chunks (excluding BOS/EOS)."""
         ids = tokenizer(text, truncation=False, return_tensors="pt").input_ids[0]
         bos, eos = tokenizer.bos_token_id, tokenizer.eos_token_id
@@ -77,7 +87,7 @@ class PromptEncoder:
             clean_tokens[i:i + cls._CHUNK_CONTENT_SIZE]
             for i in range(0, len(clean_tokens), cls._CHUNK_CONTENT_SIZE)
         ]
-        return len(ids), chunks or [[]]
+        return chunks or [[]]
 
     @classmethod
     def _chunks_to_batch_tensor(
@@ -115,15 +125,10 @@ class PromptEncoder:
         text_encoder_1 = pipeline.text_encoder
         text_encoder_2 = pipeline.text_encoder_2
 
-        p_len_1, p_chunks_1 = cls._tokenize_to_chunks(tokenizer_1, prompt)
-        p_len_2, p_chunks_2 = cls._tokenize_to_chunks(tokenizer_2, prompt)
-        n_len_1, n_chunks_1 = cls._tokenize_to_chunks(tokenizer_1, negative_prompt)
-        n_len_2, n_chunks_2 = cls._tokenize_to_chunks(tokenizer_2, negative_prompt)
-
-        if max(p_len_1, p_len_2, n_len_1, n_len_2) <= cls._CLIP_MAX_TOKENS:
-            return {}
-
-        log.info("Prompt exceeds 77 tokens, activating SDXL long prompt chunking...")
+        p_chunks_1 = cls._tokenize_to_chunks(tokenizer_1, prompt)
+        p_chunks_2 = cls._tokenize_to_chunks(tokenizer_2, prompt)
+        n_chunks_1 = cls._tokenize_to_chunks(tokenizer_1, negative_prompt)
+        n_chunks_2 = cls._tokenize_to_chunks(tokenizer_2, negative_prompt)
 
         max_chunks = max(len(p_chunks_1), len(p_chunks_2), len(n_chunks_1), len(n_chunks_2))
         t1 = cls._chunks_to_batch_tensor(tokenizer_1, p_chunks_1, max_chunks, device)
@@ -167,13 +172,8 @@ class PromptEncoder:
         tokenizer = pipeline.tokenizer
         text_encoder = pipeline.text_encoder
 
-        p_len, p_chunks = cls._tokenize_to_chunks(tokenizer, prompt)
-        n_len, n_chunks = cls._tokenize_to_chunks(tokenizer, negative_prompt)
-
-        if max(p_len, n_len) <= cls._CLIP_MAX_TOKENS:
-            return {}
-
-        log.info("Prompt exceeds 77 tokens, activating SD 1.5 long prompt chunking...")
+        p_chunks = cls._tokenize_to_chunks(tokenizer, prompt)
+        n_chunks = cls._tokenize_to_chunks(tokenizer, negative_prompt)
 
         max_chunks = max(len(p_chunks), len(n_chunks))
         t = cls._chunks_to_batch_tensor(tokenizer, p_chunks, max_chunks, device)

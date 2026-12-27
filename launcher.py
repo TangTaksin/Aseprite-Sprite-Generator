@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent
 MODELS_DIR = ROOT / "models"
@@ -27,6 +27,8 @@ INSTALLED_EXTENSION = (
 
 MIN_DRIVER = 580
 MIN_VRAM_GB = 8
+RECOMMENDED_VRAM_GB = 12
+MIN_COMPUTE_CAPABILITY = 7.5
 
 MODEL_NAME = "ponyDiffusionV6XL_v6StartWithThisOne.safetensors"
 MODEL_URL = (
@@ -48,17 +50,33 @@ def ask(question: str, default: str) -> str:
         return default
 
 
+def query_nvidia_smi(fields: str) -> Optional[List[str]]:
+    """Return the requested fields of the first GPU, or None if they are unavailable."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15, check=True,
+        ).stdout
+        return [part.strip() for part in out.splitlines()[0].split(",")]
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return None
+
+
 def query_gpu() -> Optional[Tuple[str, int, float]]:
     """Return (gpu_name, driver_major_version, vram_gb) or None if no NVIDIA GPU is found."""
     try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=15, check=True,
-        ).stdout
-        name, driver, memory = (part.strip() for part in out.splitlines()[0].split(","))
+        name, driver, memory = query_nvidia_smi("name,driver_version,memory.total") or ()
         return name, int(driver.split(".")[0]), float(memory) / 1024
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+    except ValueError:
         return None
+
+
+def is_gpu_too_old() -> bool:
+    """Tell whether the GPU predates the architectures in the bundled PyTorch (False if unknown)."""
+    try:
+        return float((query_nvidia_smi("compute_cap") or [""])[0]) < MIN_COMPUTE_CAPABILITY
+    except ValueError:
+        return False
 
 
 def check_gpu() -> None:
@@ -70,8 +88,12 @@ def check_gpu() -> None:
     print(f"GPU: {name}, {vram:.0f} GB, driver {driver}")
     if driver < MIN_DRIVER:
         print(f"[WARNING] Driver {driver} is too old (needs {MIN_DRIVER}+). Update it: https://www.nvidia.com/drivers")
-    if vram < MIN_VRAM_GB - 0.5:
-        print(f"[WARNING] {vram:.0f} GB of VRAM may not be enough ({MIN_VRAM_GB} GB recommended).")
+    if is_gpu_too_old():
+        print("[WARNING] This GPU is too old for the included PyTorch. It needs a GTX 16, RTX 20 or newer card.")
+    elif vram < MIN_VRAM_GB - 0.5:
+        print(f"[WARNING] {vram:.0f} GB of VRAM may not be enough ({RECOMMENDED_VRAM_GB} GB recommended).")
+    elif vram < RECOMMENDED_VRAM_GB - 0.5:
+        print(f"Low VRAM mode will be used. Images take longer than with {RECOMMENDED_VRAM_GB} GB or more.")
 
 
 def server_already_running(host: str = "127.0.0.1", port: int = 5000) -> bool:

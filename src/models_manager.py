@@ -4,7 +4,8 @@ import os
 import random
 import threading
 import warnings
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import psutil
 import torch
@@ -38,6 +39,8 @@ class ModelManager:
     _LORA_COMPONENTS: Tuple[str, ...] = ("unet", "text_encoder", "text_encoder_2")
     _FUSE_RAM_RESERVE_BYTES: int = 2 * 1024**3
     _FAST_CFG_CUTOFF: float = 0.6
+    _LOW_VRAM_BYTES: int = int(11.5 * 1024**3)
+    _TEXT_ENCODERS: Tuple[str, ...] = ("text_encoder", "text_encoder_2")
     _LCM_KEYWORDS: Tuple[str, ...] = ("lcm",)
     _TRAILING_EULER_KEYWORDS: Tuple[str, ...] = ("lightning", "turbo", "hyper", "dmd2")
     _DISTILLED_KEYWORDS: Tuple[str, ...] = _LCM_KEYWORDS + _TRAILING_EULER_KEYWORDS
@@ -53,6 +56,7 @@ class ModelManager:
         self.device: str = "cuda" if torch.cuda.is_available() else "cpu"
         self.model_cache: Dict[str, Any] = {}
         self.use_bf16: bool = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        self.low_vram: bool = self._has_low_vram()
 
         self.default_settings: Dict[str, Any] = {
             "num_inference_steps": 16,
@@ -68,6 +72,12 @@ class ModelManager:
 
         if torch.cuda.is_available():
             self._apply_global_cuda_optimizations()
+        if self.low_vram:
+            log.info("Low VRAM mode: text encoders stay in RAM and images are decoded in tiles")
+
+    @classmethod
+    def _has_low_vram(cls) -> bool:
+        return torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory < cls._LOW_VRAM_BYTES
 
     @property
     def _compute_dtype(self) -> torch.dtype:
@@ -115,6 +125,55 @@ class ModelManager:
         except Exception as e:
             log.warning("  Channels_last setup skipped: %s", e)
 
+    def _place_on_gpu(self, pipeline: Any) -> None:
+        """Move the pipeline to the GPU, leaving the text encoders in RAM in low VRAM mode."""
+        if not self.low_vram:
+            pipeline.to(self.device, dtype=self._compute_dtype)
+            return
+        for name, module in pipeline.components.items():
+            if isinstance(module, torch.nn.Module):
+                module.to("cpu" if name in self._TEXT_ENCODERS else self.device, dtype=self._compute_dtype)
+
+    def _move_text_encoders(self, device: str) -> None:
+        for name in self._TEXT_ENCODERS:
+            encoder = getattr(self.pipeline, name, None)
+            if encoder is not None:
+                encoder.to(device)
+        if device == "cpu":
+            torch.cuda.empty_cache()
+
+    def _encode_prompt(self, prompt: str, negative_prompt: str, is_xl: bool) -> Dict[str, Any]:
+        """Encode the prompt, borrowing GPU memory for the text encoders only when needed."""
+        args = (self.pipeline, prompt, negative_prompt, is_xl, self.device)
+        if not self.low_vram or PromptEncoder.is_cached(*args):
+            return PromptEncoder.encode(*args)
+        self._move_text_encoders(self.device)
+        embeds = PromptEncoder.encode(*args)
+        self._move_text_encoders("cpu")
+        if not embeds:
+            raise RuntimeError("Could not encode the prompt")
+        return embeds
+
+    @contextmanager
+    def _text_encoders_detached(self) -> Iterator[None]:
+        """Hide text encoders kept in RAM in low VRAM mode, because diffusers runs on the device of the first component."""
+        pipeline = self.pipeline
+        names = self._TEXT_ENCODERS if self.low_vram else ()
+        encoders = {name: getattr(pipeline, name) for name in names if hasattr(pipeline, name)}
+        try:
+            for name in encoders:
+                setattr(pipeline, name, None)
+            yield
+        finally:
+            for name, encoder in encoders.items():
+                setattr(pipeline, name, encoder)
+
+    def make_room_for_segmentation(self) -> None:
+        """Move the UNet to RAM in low VRAM mode (the next load_model brings it back)."""
+        if self.low_vram and self.pipeline is not None:
+            self.pipeline.unet.to("cpu")
+            torch.cuda.empty_cache()
+
     def _set_vae_tiling(self, enabled: bool) -> None:
         """Toggle VAE tiling (enabled only for >1024px images to prevent OOM without small-image overhead)."""
         if self.pipeline is None:
@@ -139,7 +198,7 @@ class ModelManager:
         log.info("Optimizing %s pipeline...", model_type.upper())
 
         dtype = self._compute_dtype
-        pipeline = pipeline.to(self.device, dtype=dtype)
+        self._place_on_gpu(pipeline)
         log.info("  [OK] Precision: %s", dtype)
 
         try:
@@ -421,7 +480,7 @@ class ModelManager:
 
     def _warmup_pipeline(self) -> None:
         """Run warmup inference to pre-load CUDA kernels"""
-        if self.device != "cuda" or self.pipeline is None:
+        if self.device != "cuda" or self.pipeline is None or self.low_vram:
             return
         log.info("Running warmup inference...")
         try:
@@ -445,6 +504,8 @@ class ModelManager:
         try:
             if self.model_loaded and self.current_model == model_name and self.pipeline is not None:
                 log.info("'%s' already on GPU. Skipping.", model_name)
+                if self.low_vram:
+                    self._place_on_gpu(self.pipeline)
                 return True
 
             cached = self.model_cache.pop(model_name, None)
@@ -456,7 +517,7 @@ class ModelManager:
                 log.info("Restoring '%s' from CPU cache → GPU...", model_name)
                 self.pipeline = cached
                 if self.device == "cuda":
-                    self.pipeline.to(self.device, dtype=self._compute_dtype)
+                    self._place_on_gpu(self.pipeline)
                     self._apply_channels_last(self.pipeline)
                 self.current_model = model_name
                 self.model_loaded = True
@@ -607,10 +668,10 @@ class ModelManager:
             prompt += gen_params["pixel_art_prompt_suffix"]
 
         generator, used_seed = self._prepare_seed(gen_params.get("seed", -1))
-        self._set_vae_tiling(gen_width > 1024 or gen_height > 1024)
+        self._set_vae_tiling(self.low_vram or gen_width > 1024 or gen_height > 1024)
 
         neg_prompt = gen_params.get("negative_prompt", "")
-        embed_kwargs = PromptEncoder.encode(self.pipeline, prompt, neg_prompt, is_xl, self.device)
+        embed_kwargs = self._encode_prompt(prompt, neg_prompt, is_xl)
 
         pipeline_kwargs: Dict[str, Any] = {
             "width": gen_width,
@@ -631,7 +692,7 @@ class ModelManager:
         if cancel_event is not None or cfg_cutoff_step is not None:
             pipeline_kwargs["callback_on_step_end"] = self._build_step_callback(cancel_event, cfg_cutoff_step)
 
-        with torch.inference_mode():
+        with torch.inference_mode(), self._text_encoders_detached():
             result = self.pipeline(**pipeline_kwargs)
 
         log.info("[OK] Image generation complete")

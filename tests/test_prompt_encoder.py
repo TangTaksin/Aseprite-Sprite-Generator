@@ -19,28 +19,16 @@ class DummyTokenizer:
 
 
 class TestPromptEncoder(unittest.TestCase):
-    def test_short_prompt_returns_empty_dict(self):
+    def test_short_prompt_is_encoded_and_cached_as_one_chunk(self):
+        PromptEncoder.clear_cache()
+        self.addCleanup(PromptEncoder.clear_cache)
         pipe = MagicMock()
         pipe.tokenizer = DummyTokenizer(token_count=30)
-        pipe.tokenizer_2 = DummyTokenizer(token_count=30)
-
-        res_xl = PromptEncoder.encode(
-            pipeline=pipe,
-            prompt="short prompt",
-            negative_prompt="blurry",
-            is_xl=True,
-            device="cpu",
-        )
-        self.assertEqual(res_xl, {})
-
-        res_sd = PromptEncoder.encode(
-            pipeline=pipe,
-            prompt="short prompt",
-            negative_prompt="blurry",
-            is_xl=False,
-            device="cpu",
-        )
-        self.assertEqual(res_sd, {})
+        pipe.text_encoder.side_effect = lambda ids: (torch.zeros(ids.shape[0], ids.shape[1], 768),)
+        args = (pipe, "short prompt", "blurry", False, "cpu")
+        self.assertFalse(PromptEncoder.is_cached(*args))
+        self.assertEqual(PromptEncoder.encode(*args)["prompt_embeds"].shape, (1, 77, 768))
+        self.assertTrue(PromptEncoder.is_cached(*args))
 
     def test_fallback_on_error(self):
         broken_pipe = MagicMock()

@@ -104,6 +104,53 @@ class TestModelManager(unittest.TestCase):
         self.assertFalse(mm.model_loaded)
         self.assertIn("m4", mm.model_cache)
 
+    def low_vram_manager(self):
+        class Part(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.moves = []
+
+            def to(self, device=None, **kwargs):
+                self.moves.append(device)
+                return self
+
+        parts = {name: Part() for name in ("text_encoder", "text_encoder_2", "unet", "vae")}
+        mm = ModelManager()
+        mm.device, mm.low_vram = "cuda", True
+        mm.pipeline = SimpleNamespace(components=dict(parts), **parts)
+        PromptEncoder.clear_cache()
+        self.addCleanup(PromptEncoder.clear_cache)
+        return mm, parts
+
+    def test_low_vram_keeps_text_encoders_in_ram(self):
+        mm, parts = self.low_vram_manager()
+        mm._place_on_gpu(mm.pipeline)
+        self.assertEqual({n: p.moves for n, p in parts.items()}, {
+            "text_encoder": ["cpu"], "text_encoder_2": ["cpu"], "unet": ["cuda"], "vae": ["cuda"],
+        })
+        with patch.object(PromptEncoder, "_encode_sdxl", return_value={"prompt_embeds": 1}) as encode:
+            mm._encode_prompt("a", "b", True)
+            mm._encode_prompt("a", "b", True)
+        encode.assert_called_once()
+        self.assertEqual(parts["text_encoder_2"].moves, ["cpu", "cuda", "cpu"])
+        mm.make_room_for_segmentation()
+        self.assertEqual(parts["unet"].moves, ["cuda", "cpu"])
+
+    def test_low_vram_detaches_text_encoders_only_while_generating(self):
+        mm, parts = self.low_vram_manager()
+        with self.assertRaises(InterruptedError):
+            with mm._text_encoders_detached():
+                self.assertIsNone(mm.pipeline.text_encoder)
+                raise InterruptedError
+        self.assertIs(mm.pipeline.text_encoder, parts["text_encoder"])
+        self.assertIs(mm.pipeline.text_encoder_2, parts["text_encoder_2"])
+
+    def test_normal_mode_does_not_move_anything_for_segmentation(self):
+        mm, parts = self.low_vram_manager()
+        mm.low_vram = False
+        mm.make_room_for_segmentation()
+        self.assertEqual(parts["unet"].moves, [])
+
 
 if __name__ == "__main__":
     unittest.main()

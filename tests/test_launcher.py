@@ -104,10 +104,23 @@ class TestChecks(unittest.TestCase):
         return out.getvalue()
 
     def test_gpu_messages(self):
-        reply = lambda text: {"return_value": unittest.mock.Mock(stdout=text)}
-        self.assertNotIn("WARNING", self.output_for(reply("NVIDIA GeForce RTX 5070 Ti, 621.47, 16303\n")))
-        self.assertIn("too old", self.output_for(reply("NVIDIA GeForce RTX 3060, 552.12, 12288\n")))
-        self.assertIn("8 GB recommended", self.output_for(reply("NVIDIA GeForce GTX 1650, 581.1, 4096\n")))
+        def reply(text, capability):
+            def run(command, **kwargs):
+                if "compute_cap" not in command[1]:
+                    return unittest.mock.Mock(stdout=text)
+                if capability is None:
+                    raise launcher.subprocess.CalledProcessError(2, command)
+                return unittest.mock.Mock(stdout=capability)
+            return {"side_effect": run}
+
+        self.assertNotIn("WARNING", self.output_for(reply("NVIDIA GeForce RTX 5070 Ti, 621.47, 16303\n", "12.0\n")))
+        self.assertNotIn("WARNING", self.output_for(reply("NVIDIA GeForce RTX 5070 Ti, 621.47, 16303\n", None)))
+        self.assertIn("Driver 552 is too old", self.output_for(reply("NVIDIA GeForce RTX 3060, 552.12, 12288\n", "8.6")))
+        self.assertIn("12 GB recommended", self.output_for(reply("NVIDIA GeForce GTX 1650, 581.1, 4096\n", "7.5")))
+        self.assertIn("GPU is too old", self.output_for(reply("NVIDIA GeForce GTX 1080 Ti, 581.1, 11264\n", "6.1")))
+        low = self.output_for(reply("NVIDIA GeForce RTX 4060, 581.1, 8188\n", "8.9"))
+        self.assertIn("Low VRAM mode", low)
+        self.assertNotIn("WARNING", low)
         self.assertIn("No NVIDIA GPU", self.output_for({"side_effect": FileNotFoundError()}))
 
     def test_extension_is_offered_only_when_missing_or_old(self):
@@ -119,6 +132,10 @@ class TestChecks(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 launcher.offer_extension()
             self.assertEqual(ask.called, asked, (bundled, installed))
+
+    def test_low_vram_limit_matches_the_server(self):
+        from src.models_manager import ModelManager
+        self.assertEqual((launcher.RECOMMENDED_VRAM_GB - 0.5) * 1024**3, ModelManager._LOW_VRAM_BYTES)
 
 
 if __name__ == "__main__":
